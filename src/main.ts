@@ -16,6 +16,14 @@ interface Project {
   portfolioId: number;
 }
 
+interface Resource {
+  id: number;
+  name: string;
+  mercerRole: string;
+  defaultRate: number;
+  haloEmail: string | null;
+}
+
 interface ProjectTeamMember {
   id: number;
   projectId: number;
@@ -27,17 +35,27 @@ interface ProjectTeamMember {
   rate: number; // hourly or daily
 }
 
-type SectionKey = "overview" | "admin-portfolios" | "admin-projects" | "portfolio-details" | "project-details";
+type SectionKey =
+  | "overview"
+  | "admin-portfolios"
+  | "admin-projects"
+  | "admin-resources"
+  | "portfolio-details"
+  | "project-details";
 
 let portfolios: Portfolio[] = [];
 let projects: Project[] = [];
+let resources: Resource[] = [];
 let selectedPortfolioId: number | null = null;
 let selectedProjectId: number | null = null;
 let activeSection: SectionKey = "admin-portfolios";
+let settingsExpanded = true;
+let expandedPortfolioIds = new Set<number>();
 
 let portfolioIdCounter = 1;
 let projectIdCounter = 1;
 let teamMemberIdCounter = 1;
+let resourceIdCounter = 1;
 
 let projectTeamMembers: ProjectTeamMember[] = [];
 
@@ -70,25 +88,31 @@ function render() {
   app.appendChild(shell);
 
   // On first render with empty state, try to load from Supabase
-  if (portfolios.length === 0 && projects.length === 0) {
+  if (supabase && portfolios.length === 0 && projects.length === 0) {
     void hydrateFromSupabase();
   }
 }
 
 async function hydrateFromSupabase() {
-  const [{ data: portfoliosData }, { data: projectsData }, { data: teamData }] = await Promise.all([
-    supabase.from("portfolios").select("id, name, client").order("id", { ascending: true }),
-    supabase
-      .from("projects")
-      .select("id, name, type, portfolio_id")
-      .order("id", { ascending: true }),
-    supabase
-      .from("project_team_members")
-      .select(
-        "id, project_id, employee_name, mercer_role, billable, team_allocation_pct, sow_allocation_pct, rate",
-      )
-      .order("id", { ascending: true }),
-  ]);
+  if (!supabase) return;
+  const [{ data: portfoliosData }, { data: projectsData }, { data: teamData }, { data: resourcesData }] =
+    await Promise.all([
+      supabase.from("portfolios").select("id, name, client").order("id", { ascending: true }),
+      supabase
+        .from("projects")
+        .select("id, name, type, portfolio_id")
+        .order("id", { ascending: true }),
+      supabase
+        .from("project_team_members")
+        .select(
+          "id, project_id, employee_name, mercer_role, billable, team_allocation_pct, sow_allocation_pct, rate",
+        )
+        .order("id", { ascending: true }),
+      supabase
+        .from("resources")
+        .select("id, name, mercer_role, default_rate, halo_email")
+        .order("id", { ascending: true }),
+    ]);
 
   portfolios =
     portfoliosData?.map((row) => ({
@@ -117,9 +141,19 @@ async function hydrateFromSupabase() {
       rate: row.rate,
     })) ?? [];
 
+  resources =
+    resourcesData?.map((row) => ({
+      id: row.id,
+      name: row.name,
+      mercerRole: row.mercer_role,
+      defaultRate: row.default_rate,
+      haloEmail: row.halo_email ?? null,
+    })) ?? [];
+
   portfolioIdCounter = portfolios.reduce((max, p) => Math.max(max, p.id), 0) + 1;
   projectIdCounter = projects.reduce((max, p) => Math.max(max, p.id), 0) + 1;
   teamMemberIdCounter = projectTeamMembers.reduce((max, m) => Math.max(max, m.id), 0) + 1;
+  resourceIdCounter = resources.reduce((max, r) => Math.max(max, r.id), 0) + 1;
 
   if (selectedPortfolioId == null && portfolios.length > 0) {
     selectedPortfolioId = portfolios[0].id;
@@ -145,10 +179,95 @@ function renderSidebar(): HTMLElement {
 
   const nav = createElement("nav", { className: "sidebar-nav" });
 
+  function addSidebarIcon(
+    button: HTMLButtonElement,
+    kind: "dashboard" | "portfolios" | "projects" | "resources",
+  ) {
+    const iconSpan = document.createElement("span");
+    iconSpan.className = "sidebar-nav-icon";
+
+    const svgNS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("viewBox", "0 0 20 20");
+    svg.setAttribute("aria-hidden", "true");
+
+    if (kind === "dashboard") {
+      const rect1 = document.createElementNS(svgNS, "rect");
+      rect1.setAttribute("x", "2.5");
+      rect1.setAttribute("y", "3");
+      rect1.setAttribute("width", "7");
+      rect1.setAttribute("height", "6");
+      const rect2 = document.createElementNS(svgNS, "rect");
+      rect2.setAttribute("x", "10.5");
+      rect2.setAttribute("y", "3");
+      rect2.setAttribute("width", "7");
+      rect2.setAttribute("height", "4");
+      const rect3 = document.createElementNS(svgNS, "rect");
+      rect3.setAttribute("x", "2.5");
+      rect3.setAttribute("y", "10.5");
+      rect3.setAttribute("width", "7");
+      rect3.setAttribute("height", "6");
+      const rect4 = document.createElementNS(svgNS, "rect");
+      rect4.setAttribute("x", "10.5");
+      rect4.setAttribute("y", "8.5");
+      rect4.setAttribute("width", "7");
+      rect4.setAttribute("height", "8");
+      [rect1, rect2, rect3, rect4].forEach((r) => {
+        r.setAttribute("rx", "1.4");
+        svg.appendChild(r);
+      });
+    } else if (kind === "portfolios") {
+      const folder = document.createElementNS(svgNS, "path");
+      folder.setAttribute(
+        "d",
+        "M3 6.5h4l1.4-2h8.1a1.5 1.5 0 0 1 1.5 1.5v8.5A1.5 1.5 0 0 1 16.5 16H3.5A1.5 1.5 0 0 1 2 14.5V8a1.5 1.5 0 0 1 1-1.5Z",
+      );
+      svg.appendChild(folder);
+    } else if (kind === "projects") {
+      const line1 = document.createElementNS(svgNS, "rect");
+      line1.setAttribute("x", "3");
+      line1.setAttribute("y", "4");
+      line1.setAttribute("width", "14");
+      line1.setAttribute("height", "2");
+      const line2 = document.createElementNS(svgNS, "rect");
+      line2.setAttribute("x", "3");
+      line2.setAttribute("y", "9");
+      line2.setAttribute("width", "10");
+      line2.setAttribute("height", "2");
+      const line3 = document.createElementNS(svgNS, "rect");
+      line3.setAttribute("x", "3");
+      line3.setAttribute("y", "14");
+      line3.setAttribute("width", "7");
+      line3.setAttribute("height", "2");
+      [line1, line2, line3].forEach((r) => {
+        r.setAttribute("rx", "1");
+        svg.appendChild(r);
+      });
+    } else if (kind === "resources") {
+      const outer = document.createElementNS(svgNS, "circle");
+      outer.setAttribute("cx", "10");
+      outer.setAttribute("cy", "7");
+      outer.setAttribute("r", "3");
+      const base = document.createElementNS(svgNS, "path");
+      base.setAttribute("d", "M4.5 15.5a5.5 5.5 0 0 1 11 0");
+      svg.appendChild(outer);
+      svg.appendChild(base);
+    }
+
+    iconSpan.appendChild(svg);
+
+    const labelSpan = document.createElement("span");
+    labelSpan.className = "sidebar-nav-label-text";
+    labelSpan.textContent = button.textContent ?? "";
+    button.textContent = "";
+    button.appendChild(iconSpan);
+    button.appendChild(labelSpan);
+  }
+
   const overviewBtn = createElement("button", {
     className:
       "sidebar-nav-item" + (activeSection === "overview" ? " sidebar-nav-item-active" : ""),
-    text: "Overview",
+    text: "Dashboard",
   }) as HTMLButtonElement;
   overviewBtn.type = "button";
   overviewBtn.addEventListener("click", () => {
@@ -157,35 +276,8 @@ function renderSidebar(): HTMLElement {
     selectedProjectId = null;
     render();
   });
+  addSidebarIcon(overviewBtn, "dashboard");
   nav.appendChild(overviewBtn);
-
-  // Admin section for CRUD screens
-  const adminLabel = createElement("div", { className: "sidebar-nav-label", text: "Admin" });
-  nav.appendChild(adminLabel);
-
-  const portfoliosAdminBtn = createElement("button", {
-    className:
-      "sidebar-nav-item" + (activeSection === "admin-portfolios" ? " sidebar-nav-item-active" : ""),
-    text: "Portfolios",
-  }) as HTMLButtonElement;
-  portfoliosAdminBtn.type = "button";
-  portfoliosAdminBtn.addEventListener("click", () => {
-    activeSection = "admin-portfolios";
-    render();
-  });
-  nav.appendChild(portfoliosAdminBtn);
-
-  const projectsAdminBtn = createElement("button", {
-    className:
-      "sidebar-nav-item" + (activeSection === "admin-projects" ? " sidebar-nav-item-active" : ""),
-    text: "Projects",
-  }) as HTMLButtonElement;
-  projectsAdminBtn.type = "button";
-  projectsAdminBtn.addEventListener("click", () => {
-    activeSection = "admin-projects";
-    render();
-  });
-  nav.appendChild(projectsAdminBtn);
 
   // Dynamic tree: portfolios and projects (navigation)
   if (portfolios.length > 0) {
@@ -210,7 +302,22 @@ function renderSidebar(): HTMLElement {
       text: `${portfolio.name} - ${portfolio.client}`,
     }) as HTMLButtonElement;
     portfolioBtn.type = "button";
+    const chevron = document.createElement("span");
+    chevron.className = "sidebar-tree-chevron";
+    chevron.textContent = expandedPortfolioIds.has(portfolio.id) ? "▾" : "▸";
+    const label = document.createElement("span");
+    label.className = "sidebar-nav-label-text";
+    label.textContent = `${portfolio.name} - ${portfolio.client}`;
+    portfolioBtn.textContent = "";
+    portfolioBtn.appendChild(label);
+    portfolioBtn.appendChild(chevron);
+
     portfolioBtn.addEventListener("click", () => {
+      if (expandedPortfolioIds.has(portfolio.id)) {
+        expandedPortfolioIds.delete(portfolio.id);
+      } else {
+        expandedPortfolioIds.add(portfolio.id);
+      }
       selectedPortfolioId = portfolio.id;
       selectedProjectId = null;
       activeSection = "portfolio-details";
@@ -218,26 +325,87 @@ function renderSidebar(): HTMLElement {
     });
     nav.appendChild(portfolioBtn);
 
-    const relatedProjects = projects.filter((p) => p.portfolioId === portfolio.id);
-    relatedProjects.forEach((project) => {
-      const projectBtn = createElement("button", {
-        className:
-          "sidebar-nav-item sidebar-nav-item-project" +
-          (activeSection === "project-details" && selectedProjectId === project.id
-            ? " sidebar-nav-item-active"
-            : ""),
-        text: project.name,
-      }) as HTMLButtonElement;
-      projectBtn.type = "button";
-      projectBtn.addEventListener("click", () => {
-        selectedPortfolioId = portfolio.id;
-        selectedProjectId = project.id;
-        activeSection = "project-details";
-        render();
+    if (expandedPortfolioIds.has(portfolio.id)) {
+      const relatedProjects = projects.filter((p) => p.portfolioId === portfolio.id);
+      relatedProjects.forEach((project, index) => {
+        const projectBtn = createElement("button", {
+          className:
+            "sidebar-nav-item sidebar-nav-item-project" +
+            (activeSection === "project-details" && selectedProjectId === project.id
+              ? " sidebar-nav-item-active"
+              : ""),
+          text: project.name,
+        }) as HTMLButtonElement;
+        projectBtn.type = "button";
+        projectBtn.addEventListener("click", () => {
+          selectedPortfolioId = portfolio.id;
+          selectedProjectId = project.id;
+          activeSection = "project-details";
+          render();
+        });
+        if (index === relatedProjects.length - 1) {
+          projectBtn.classList.add("sidebar-nav-item-project-last");
+        }
+        nav.appendChild(projectBtn);
       });
-      nav.appendChild(projectBtn);
-    });
+    }
   });
+
+  // Settings section (formerly Admin) – placed at the end
+  const settingsToggle = createElement("button", {
+    className: "sidebar-nav-label sidebar-nav-label-button",
+    text: "Settings",
+  }) as HTMLButtonElement;
+  settingsToggle.type = "button";
+  settingsToggle.addEventListener("click", () => {
+    settingsExpanded = !settingsExpanded;
+    render();
+  });
+  nav.appendChild(settingsToggle);
+
+  if (settingsExpanded) {
+    const portfoliosAdminBtn = createElement("button", {
+      className:
+        "sidebar-nav-item" +
+        (activeSection === "admin-portfolios" ? " sidebar-nav-item-active" : ""),
+      text: "Portfolios",
+    }) as HTMLButtonElement;
+    portfoliosAdminBtn.type = "button";
+    portfoliosAdminBtn.addEventListener("click", () => {
+      activeSection = "admin-portfolios";
+      render();
+    });
+    addSidebarIcon(portfoliosAdminBtn, "portfolios");
+    nav.appendChild(portfoliosAdminBtn);
+
+    const projectsAdminBtn = createElement("button", {
+      className:
+        "sidebar-nav-item" +
+        (activeSection === "admin-projects" ? " sidebar-nav-item-active" : ""),
+      text: "Projects",
+    }) as HTMLButtonElement;
+    projectsAdminBtn.type = "button";
+    projectsAdminBtn.addEventListener("click", () => {
+      activeSection = "admin-projects";
+      render();
+    });
+    addSidebarIcon(projectsAdminBtn, "projects");
+    nav.appendChild(projectsAdminBtn);
+
+    const resourcesAdminBtn = createElement("button", {
+      className:
+        "sidebar-nav-item" +
+        (activeSection === "admin-resources" ? " sidebar-nav-item-active" : ""),
+      text: "Resources",
+    }) as HTMLButtonElement;
+    resourcesAdminBtn.type = "button";
+    resourcesAdminBtn.addEventListener("click", () => {
+      activeSection = "admin-resources";
+      render();
+    });
+    addSidebarIcon(resourcesAdminBtn, "resources");
+    nav.appendChild(resourcesAdminBtn);
+  }
 
   sidebar.appendChild(logo);
   sidebar.appendChild(nav);
@@ -252,34 +420,75 @@ function renderMainArea(): HTMLElement {
   const main = createElement("div", { className: "main-area" });
 
   const header = createElement("header", { className: "main-header" });
-  const titleText =
-    activeSection === "overview"
-      ? "Overview"
-      : activeSection === "admin-portfolios"
-        ? "Admin · Portfolios"
+  let titleText = "";
+  let subtitleText = "";
+
+  if (activeSection === "overview") {
+    titleText = "Dashboard";
+    subtitleText = "Coming soon: delivery health and status metrics.";
+  } else if (
+    activeSection === "admin-portfolios" ||
+    activeSection === "admin-projects" ||
+    activeSection === "admin-resources"
+  ) {
+    const breadcrumbs = createElement("nav", { className: "breadcrumbs" });
+    const adminLink = createElement("button", {
+      className:
+        "breadcrumbs-item" + (activeSection === "admin-portfolios" ? " breadcrumbs-item-active" : ""),
+      text: "Admin",
+    }) as HTMLButtonElement;
+    adminLink.type = "button";
+    adminLink.addEventListener("click", () => {
+      activeSection = "admin-portfolios";
+      render();
+    });
+
+    const separator = createElement("span", {
+      className: "breadcrumbs-separator",
+      text: "›",
+    });
+
+    const currentLabel =
+      activeSection === "admin-portfolios"
+        ? "Portfolios"
         : activeSection === "admin-projects"
-          ? "Admin · Projects"
-          : activeSection === "portfolio-details"
-            ? "Portfolio details"
-            : activeSection === "project-details"
-              ? "Project details"
-              : "";
-  const subtitleText =
-    activeSection === "overview"
-      ? "Coming soon: delivery health and status metrics."
-      : activeSection === "admin-portfolios"
+          ? "Projects"
+          : "Resources";
+    const current = createElement("span", {
+      className: "breadcrumbs-item breadcrumbs-item-current",
+      text: currentLabel,
+    });
+
+    breadcrumbs.appendChild(adminLink);
+    breadcrumbs.appendChild(separator);
+    breadcrumbs.appendChild(current);
+    header.appendChild(breadcrumbs);
+
+    titleText = currentLabel;
+    subtitleText =
+      activeSection === "admin-portfolios"
         ? "Create and manage portfolios."
         : activeSection === "admin-projects"
           ? "Create and manage projects for a selected portfolio."
-          : activeSection === "portfolio-details"
-            ? "Quick view of the selected portfolio and its projects."
-            : activeSection === "project-details"
-              ? "Quick view of the selected project in its portfolio."
-              : "";
-  const title = createElement("h1", { text: titleText });
-  const subtitle = createElement("p", { className: "main-header-subtitle", text: subtitleText });
-  header.appendChild(title);
-  header.appendChild(subtitle);
+          : "Create and manage reusable resources for your projects.";
+  } else if (activeSection === "portfolio-details") {
+    titleText = "Portfolio details";
+    subtitleText = "Quick view of the selected portfolio and its projects.";
+  } else if (activeSection === "project-details") {
+    titleText = "Project details";
+    subtitleText = "Quick view of the selected project in its portfolio.";
+  }
+  // Only show main title/subtitle in header for non-admin sections
+  if (
+    activeSection === "overview" ||
+    activeSection === "portfolio-details" ||
+    activeSection === "project-details"
+  ) {
+    const title = createElement("h1", { text: titleText });
+    const subtitle = createElement("p", { className: "main-header-subtitle", text: subtitleText });
+    header.appendChild(title);
+    header.appendChild(subtitle);
+  }
 
   main.appendChild(header);
 
@@ -315,6 +524,13 @@ function renderMainArea(): HTMLElement {
   if (activeSection === "admin-projects") {
     const panel = createElement("div", { className: "panel panel-full" });
     panel.appendChild(renderProjectsSection());
+    main.appendChild(panel);
+    return main;
+  }
+
+  if (activeSection === "admin-resources") {
+    const panel = createElement("div", { className: "panel panel-full" });
+    panel.appendChild(renderResourcesSection());
     main.appendChild(panel);
     return main;
   }
@@ -454,164 +670,357 @@ function renderProjectDetails(): HTMLElement {
     );
   }
 
-  // Project team section
+  // Project team section (list + modal trigger)
+  const teamHeaderRow = createElement("div", { className: "panel-section-header" });
   const teamHeading = createElement("h3", {
     className: "panel-section-title",
     text: "Project team",
   });
-  card.appendChild(teamHeading);
-
-  const teamForm = createElement("form", { className: "form project-team-form" }) as HTMLFormElement;
-
-  const employeeGroup = createElement("div", { className: "form-group" });
-  const employeeLabel = createElement("label", { text: "Employee name" });
-  const employeeInput = createElement("input") as HTMLInputElement;
-  employeeInput.type = "text";
-  employeeInput.placeholder = "e.g. John Doe";
-  employeeInput.required = true;
-  employeeGroup.appendChild(employeeLabel);
-  employeeGroup.appendChild(employeeInput);
-
-  const roleGroup = createElement("div", { className: "form-group" });
-  const roleLabel = createElement("label", { text: "Mercer role" });
-  const roleInput = createElement("input") as HTMLInputElement;
-  roleInput.type = "text";
-  roleInput.placeholder = "e.g. Sr. Developer";
-  roleGroup.appendChild(roleLabel);
-  roleGroup.appendChild(roleInput);
-
-  const billableGroup = createElement("div", { className: "form-group" });
-  const billableLabel = createElement("label", { text: "Billable" });
-  const billableSelect = createElement("select") as HTMLSelectElement;
-  ["Yes", "No"].forEach((v) => {
-    const opt = createElement("option", { text: v }) as HTMLOptionElement;
-    opt.value = v;
-    billableSelect.appendChild(opt);
-  });
-  billableGroup.appendChild(billableLabel);
-  billableGroup.appendChild(billableSelect);
-
-  const teamAllocGroup = createElement("div", { className: "form-group" });
-  const teamAllocLabel = createElement("label", { text: "Team allocation (%)" });
-  const teamAllocInput = createElement("input") as HTMLInputElement;
-  teamAllocInput.type = "number";
-  teamAllocInput.min = "0";
-  teamAllocInput.max = "100";
-  teamAllocInput.step = "5";
-  teamAllocInput.placeholder = "100";
-  teamAllocGroup.appendChild(teamAllocLabel);
-  teamAllocGroup.appendChild(teamAllocInput);
-
-  const sowAllocGroup = createElement("div", { className: "form-group" });
-  const sowAllocLabel = createElement("label", { text: "SOW allocation (%)" });
-  const sowAllocInput = createElement("input") as HTMLInputElement;
-  sowAllocInput.type = "number";
-  sowAllocInput.min = "0";
-  sowAllocInput.max = "100";
-  sowAllocInput.step = "5";
-  sowAllocInput.placeholder = "100";
-  sowAllocGroup.appendChild(sowAllocLabel);
-  sowAllocGroup.appendChild(sowAllocInput);
-
-  const rateGroup = createElement("div", { className: "form-group" });
-  const rateLabel = createElement("label", { text: "Rate" });
-  const rateInput = createElement("input") as HTMLInputElement;
-  rateInput.type = "number";
-  rateInput.min = "0";
-  rateInput.step = "1";
-  rateInput.placeholder = "70";
-  rateGroup.appendChild(rateLabel);
-  rateGroup.appendChild(rateInput);
-
-  const hiddenMemberIdInput = createElement("input") as HTMLInputElement;
-  hiddenMemberIdInput.type = "hidden";
-
-  const teamActions = createElement("div", { className: "form-actions" });
-  const saveMemberBtn = createElement("button", {
-    className: "btn primary",
-    text: "Save member",
+  const addMemberBtn = createElement("button", {
+    className: "btn primary small",
+    text: "Add team member",
   }) as HTMLButtonElement;
-  saveMemberBtn.type = "submit";
-  const clearMemberBtn = createElement("button", {
-    className: "btn ghost",
-    text: "Clear",
-  }) as HTMLButtonElement;
-  clearMemberBtn.type = "button";
-  teamActions.appendChild(saveMemberBtn);
-  teamActions.appendChild(clearMemberBtn);
+  addMemberBtn.type = "button";
+  teamHeaderRow.appendChild(teamHeading);
+  teamHeaderRow.appendChild(addMemberBtn);
+  card.appendChild(teamHeaderRow);
 
-  teamForm.appendChild(employeeGroup);
-  teamForm.appendChild(roleGroup);
-  teamForm.appendChild(billableGroup);
-  teamForm.appendChild(teamAllocGroup);
-  teamForm.appendChild(sowAllocGroup);
-  teamForm.appendChild(rateGroup);
-  teamForm.appendChild(hiddenMemberIdInput);
-  teamForm.appendChild(teamActions);
+  function openTeamMemberModal(existingMember?: ProjectTeamMember) {
+    const overlay = createElement("div", { className: "modal-overlay" });
+    const modal = createElement("div", { className: "modal" });
 
-  teamForm.addEventListener("submit", (event) => {
-    event.preventDefault();
+    const modalHeader = createElement("div", { className: "modal-header" });
+    const modalTitle = createElement("h3", {
+      className: "modal-title",
+      text: existingMember ? "Edit team member" : "Add team member",
+    });
+    const closeBtn = createElement("button", {
+      className: "modal-close",
+      text: "×",
+    }) as HTMLButtonElement;
+    closeBtn.type = "button";
 
-    const employeeName = employeeInput.value.trim();
-    const mercerRole = roleInput.value.trim();
-    const billable = billableSelect.value as "Yes" | "No";
-    const teamAllocationPct = Number(teamAllocInput.value || "0");
-    const sowAllocationPct = Number(sowAllocInput.value || "0");
-    const rate = Number(rateInput.value || "0");
-    const existingId = hiddenMemberIdInput.value ? Number(hiddenMemberIdInput.value) : null;
+    const modalBody = createElement("div", { className: "modal-body" });
 
-    if (!employeeName) {
-      alert("Please enter an employee name.");
-      return;
+    modalHeader.appendChild(modalTitle);
+    modalHeader.appendChild(closeBtn);
+    modal.appendChild(modalHeader);
+    modal.appendChild(modalBody);
+    overlay.appendChild(modal);
+
+    function closeModal() {
+      overlay.remove();
     }
 
-    if (existingId != null) {
-      projectTeamMembers = projectTeamMembers.map((m) =>
-        m.id === existingId
-          ? {
-              ...m,
-              employeeName,
-              mercerRole,
-              billable,
-              teamAllocationPct,
-              sowAllocationPct,
-              rate,
-            }
-          : m,
-      );
+    overlay.addEventListener("click", (event) => {
+      if (event.target === overlay) {
+        closeModal();
+      }
+    });
+    closeBtn.addEventListener("click", () => {
+      closeModal();
+    });
+
+    // Build form inside modal
+    const teamForm = createElement("form", {
+      className: "form project-team-form",
+    }) as HTMLFormElement;
+
+    const employeeGroup = createElement("div", { className: "form-group" });
+    const employeeLabel = createElement("label", { text: "Employee name" });
+    const employeeInput = createElement("input") as HTMLInputElement;
+    employeeInput.type = "text";
+    employeeInput.placeholder = "e.g. John Doe";
+    employeeInput.required = true;
+    employeeGroup.appendChild(employeeLabel);
+    employeeGroup.appendChild(employeeInput);
+
+    const roleGroup = createElement("div", { className: "form-group" });
+    const roleLabel = createElement("label", { text: "Mercer role" });
+    const roleInput = createElement("input") as HTMLInputElement;
+    roleInput.type = "text";
+    roleInput.placeholder = "e.g. Sr. Developer";
+    roleGroup.appendChild(roleLabel);
+    roleGroup.appendChild(roleInput);
+
+    const billableGroup = createElement("div", { className: "form-group" });
+    const billableLabel = createElement("label", { text: "Billable" });
+    const billableSelect = createElement("select") as HTMLSelectElement;
+    ["Yes", "No"].forEach((v) => {
+      const opt = createElement("option", { text: v }) as HTMLOptionElement;
+      opt.value = v;
+      billableSelect.appendChild(opt);
+    });
+    billableGroup.appendChild(billableLabel);
+    billableGroup.appendChild(billableSelect);
+
+    const teamAllocGroup = createElement("div", { className: "form-group" });
+    const teamAllocLabel = createElement("label", { text: "Team allocation (%)" });
+    const teamAllocInput = createElement("input") as HTMLInputElement;
+    teamAllocInput.type = "number";
+    teamAllocInput.min = "0";
+    teamAllocInput.max = "100";
+    teamAllocInput.step = "5";
+    teamAllocInput.placeholder = "100";
+    teamAllocGroup.appendChild(teamAllocLabel);
+    teamAllocGroup.appendChild(teamAllocInput);
+
+    const sowAllocGroup = createElement("div", { className: "form-group" });
+    const sowAllocLabel = createElement("label", { text: "SOW allocation (%)" });
+    const sowAllocInput = createElement("input") as HTMLInputElement;
+    sowAllocInput.type = "number";
+    sowAllocInput.min = "0";
+    sowAllocInput.max = "100";
+    sowAllocInput.step = "5";
+    sowAllocInput.placeholder = "100";
+    sowAllocGroup.appendChild(sowAllocLabel);
+    sowAllocGroup.appendChild(sowAllocInput);
+
+    const rateGroup = createElement("div", { className: "form-group" });
+    const rateLabel = createElement("label", { text: "Rate" });
+    const rateInput = createElement("input") as HTMLInputElement;
+    rateInput.type = "number";
+    rateInput.min = "0";
+    rateInput.step = "1";
+    rateInput.placeholder = "70";
+    rateGroup.appendChild(rateLabel);
+    rateGroup.appendChild(rateInput);
+
+    const teamActions = createElement("div", { className: "form-actions" });
+    const saveMemberBtn = createElement("button", {
+      className: "btn primary",
+      text: existingMember ? "Save changes" : "Save member",
+    }) as HTMLButtonElement;
+    saveMemberBtn.type = "submit";
+    const clearMemberBtn = createElement("button", {
+      className: "btn ghost",
+      text: "Clear",
+    }) as HTMLButtonElement;
+    clearMemberBtn.type = "button";
+    teamActions.appendChild(saveMemberBtn);
+    teamActions.appendChild(clearMemberBtn);
+
+    teamForm.appendChild(employeeGroup);
+    teamForm.appendChild(roleGroup);
+    teamForm.appendChild(billableGroup);
+    teamForm.appendChild(teamAllocGroup);
+    teamForm.appendChild(sowAllocGroup);
+    teamForm.appendChild(rateGroup);
+    teamForm.appendChild(teamActions);
+
+    const suggestionsInfo =
+      resources.length === 0
+        ? createElement("p", {
+            className: "empty-state",
+            text: "No predefined resources yet. You can create them in Admin · Resources.",
+          })
+        : null;
+
+    const suggestionsContainer = createElement("div", {
+      className: "typeahead-container",
+    });
+    const suggestionsList = createElement("div", {
+      className: "typeahead-list",
+    });
+    suggestionsContainer.appendChild(suggestionsList);
+
+    // Prefill if editing
+    if (existingMember) {
+      employeeInput.value = existingMember.employeeName;
+      roleInput.value = existingMember.mercerRole;
+      billableSelect.value = existingMember.billable;
+      teamAllocInput.value = String(existingMember.teamAllocationPct ?? "");
+      sowAllocInput.value = String(existingMember.sowAllocationPct ?? "");
+      rateInput.value = String(existingMember.rate ?? "");
     } else {
-      projectTeamMembers.push({
-        id: teamMemberIdCounter++,
-        projectId: project.id,
-        employeeName,
-        mercerRole,
-        billable,
-        teamAllocationPct,
-        sowAllocationPct,
-        rate,
-      });
+      if (resources.length > 0) {
+        billableSelect.value = resources[0].billable;
+      }
     }
 
-    employeeInput.value = "";
-    roleInput.value = "";
-    teamAllocInput.value = "";
-    sowAllocInput.value = "";
-    rateInput.value = "";
-    hiddenMemberIdInput.value = "";
+    function clearSuggestions() {
+      suggestionsList.innerHTML = "";
+      suggestionsList.classList.remove("visible");
+    }
 
-    render();
+    function showSuggestions(query: string) {
+      suggestionsList.innerHTML = "";
+      const trimmed = query.trim().toLowerCase();
+      if (!trimmed) {
+        clearSuggestions();
+        return;
+      }
+      const matches = resources.filter((r) =>
+        r.name.toLowerCase().includes(trimmed),
+      );
+      if (matches.length === 0) {
+        clearSuggestions();
+        return;
+      }
+
+      matches.slice(0, 8).forEach((resource) => {
+        const item = createElement("button", {
+          className: "typeahead-item",
+          text: `${resource.name} · ${resource.mercerRole || "No role"}`,
+        }) as HTMLButtonElement;
+        item.type = "button";
+        item.addEventListener("click", () => {
+          employeeInput.value = resource.name;
+          roleInput.value = resource.mercerRole;
+          rateInput.value = String(resource.defaultRate ?? "");
+          clearSuggestions();
+          employeeInput.focus();
+        });
+        suggestionsList.appendChild(item);
+      });
+
+      suggestionsList.classList.add("visible");
+    }
+
+    employeeInput.addEventListener("input", () => {
+      showSuggestions(employeeInput.value);
+    });
+
+    employeeInput.addEventListener("blur", () => {
+      setTimeout(() => {
+        clearSuggestions();
+      }, 150);
+    });
+
+    teamForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+
+      const employeeName = employeeInput.value.trim();
+      const mercerRole = roleInput.value.trim();
+      const billable = billableSelect.value as "Yes" | "No";
+      const teamAllocationPct = Number(teamAllocInput.value || "0");
+      const sowAllocationPct = Number(sowAllocInput.value || "0");
+      const rate = Number(rateInput.value || "0");
+      const existingId = existingMember?.id ?? null;
+
+      if (!employeeName) {
+        alert("Please enter an employee name.");
+        return;
+      }
+
+      if (existingId != null) {
+        if (!supabase) {
+          projectTeamMembers = projectTeamMembers.map((m) =>
+            m.id === existingId
+              ? {
+                  ...m,
+                  employeeName,
+                  mercerRole,
+                  billable,
+                  teamAllocationPct,
+                  sowAllocationPct,
+                  rate,
+                }
+              : m,
+          );
+        } else {
+          const { error } = await supabase
+            .from("project_team_members")
+            .update({
+              employee_name: employeeName,
+              mercer_role: mercerRole,
+              billable,
+              team_allocation_pct: teamAllocationPct,
+              sow_allocation_pct: sowAllocationPct,
+              rate,
+            })
+            .eq("id", existingId);
+          if (error) {
+            alert(`Error updating team member: ${error.message}`);
+            return;
+          }
+
+          projectTeamMembers = projectTeamMembers.map((m) =>
+            m.id === existingId
+              ? {
+                  ...m,
+                  employeeName,
+                  mercerRole,
+                  billable,
+                  teamAllocationPct,
+                  sowAllocationPct,
+                  rate,
+                }
+              : m,
+          );
+        }
+      } else {
+        if (!supabase) {
+          const newMember: ProjectTeamMember = {
+            id: teamMemberIdCounter++,
+            projectId: project.id,
+            employeeName,
+            mercerRole,
+            billable,
+            teamAllocationPct,
+            sowAllocationPct,
+            rate,
+          };
+          projectTeamMembers.push(newMember);
+        } else {
+          const { data, error } = await supabase
+            .from("project_team_members")
+            .insert({
+              project_id: project.id,
+              employee_name: employeeName,
+              mercer_role: mercerRole,
+              billable,
+              team_allocation_pct: teamAllocationPct,
+              sow_allocation_pct: sowAllocationPct,
+              rate,
+            })
+            .select(
+              "id, project_id, employee_name, mercer_role, billable, team_allocation_pct, sow_allocation_pct, rate",
+            )
+            .single();
+          if (error || !data) {
+            alert(`Error creating team member: ${error?.message ?? "Unknown error"}`);
+            return;
+          }
+          projectTeamMembers.push({
+            id: data.id,
+            projectId: data.project_id,
+            employeeName: data.employee_name,
+            mercerRole: data.mercer_role,
+            billable: data.billable as "Yes" | "No",
+            teamAllocationPct: data.team_allocation_pct,
+            sowAllocationPct: data.sow_allocation_pct,
+            rate: data.rate,
+          });
+        }
+      }
+
+      closeModal();
+      render();
+    });
+
+    clearMemberBtn.addEventListener("click", () => {
+      employeeInput.value = "";
+      roleInput.value = "";
+      billableSelect.value = "Yes";
+      teamAllocInput.value = "";
+      sowAllocInput.value = "";
+      rateInput.value = "";
+      employeeInput.focus();
+    });
+
+    modalBody.appendChild(teamForm);
+    if (suggestionsInfo) {
+      modalBody.appendChild(suggestionsInfo);
+    }
+    modalBody.appendChild(suggestionsContainer);
+    document.body.appendChild(overlay);
+    employeeInput.focus();
+  }
+
+  addMemberBtn.addEventListener("click", () => {
+    openTeamMemberModal();
   });
-
-  clearMemberBtn.addEventListener("click", () => {
-    employeeInput.value = "";
-    roleInput.value = "";
-    teamAllocInput.value = "";
-    sowAllocInput.value = "";
-    rateInput.value = "";
-    hiddenMemberIdInput.value = "";
-  });
-
-  card.appendChild(teamForm);
 
   const projectMembers = projectTeamMembers.filter((m) => m.projectId === project.id);
 
@@ -619,7 +1028,7 @@ function renderProjectDetails(): HTMLElement {
     card.appendChild(
       createElement("p", {
         className: "empty-state",
-        text: "No team members yet. Add at least one using the form above.",
+        text: "No team members yet. Add at least one using the “Add team member” button.",
       }),
     );
     return card;
@@ -699,9 +1108,19 @@ function renderProjectDetails(): HTMLElement {
       className: "btn-link btn-link-danger",
       text: "Remove",
     }) as HTMLButtonElement;
-    deleteBtn.addEventListener("click", () => {
+    deleteBtn.addEventListener("click", async () => {
       if (!confirm("Are you sure you want to remove this team member from the project?")) {
         return;
+      }
+      if (supabase) {
+        const { error } = await supabase
+          .from("project_team_members")
+          .delete()
+          .eq("id", member.id);
+        if (error) {
+          alert(`Error deleting team member: ${error.message}`);
+          return;
+        }
       }
       projectTeamMembers = projectTeamMembers.filter((m) => m.id !== member.id);
       render();
@@ -722,11 +1141,574 @@ function renderProjectDetails(): HTMLElement {
   return card;
 }
 
+function renderResourcesSection(): HTMLElement {
+  const section = createElement("section");
+
+  const headerRow = createElement("div", { className: "panel-header panel-header-with-actions" });
+  const headerText = createElement("div");
+  const title = createElement("h2", { text: "Resources" });
+  const subtitle = createElement("p", {
+    className: "panel-subtitle",
+    text: "Create and manage reusable resources for your projects.",
+  });
+  headerText.appendChild(title);
+  headerText.appendChild(subtitle);
+  const addBtn = createElement("button", {
+    className: "btn primary small",
+    text: "Add resource",
+  }) as HTMLButtonElement;
+  addBtn.type = "button";
+  headerRow.appendChild(headerText);
+  headerRow.appendChild(addBtn);
+  section.appendChild(headerRow);
+
+  function openResourceModal(existing?: Resource) {
+    const overlay = createElement("div", { className: "modal-overlay" });
+    const modal = createElement("div", { className: "modal" });
+
+    const modalHeader = createElement("div", { className: "modal-header" });
+    const modalTitle = createElement("h3", {
+      className: "modal-title",
+      text: existing ? "Edit resource" : "Add resource",
+    });
+    const closeBtn = createElement("button", {
+      className: "modal-close",
+      text: "×",
+    }) as HTMLButtonElement;
+    closeBtn.type = "button";
+
+    modalHeader.appendChild(modalTitle);
+    modalHeader.appendChild(closeBtn);
+    modal.appendChild(modalHeader);
+
+    const modalBody = createElement("div", { className: "modal-body" });
+
+    const form = createElement("form", { className: "form" }) as HTMLFormElement;
+
+    const nameGroup = createElement("div", { className: "form-group" });
+    const nameLabel = createElement("label", { text: "Resource name" });
+    const nameInput = createElement("input") as HTMLInputElement;
+    nameInput.type = "text";
+    nameInput.required = true;
+    nameInput.placeholder = "e.g. John Doe";
+    nameGroup.appendChild(nameLabel);
+    nameGroup.appendChild(nameInput);
+
+    const roleGroup = createElement("div", { className: "form-group" });
+    const roleLabel = createElement("label", { text: "Mercer role" });
+    const roleInput = createElement("input") as HTMLInputElement;
+    roleInput.type = "text";
+    roleInput.placeholder = "e.g. Sr. Developer";
+    roleGroup.appendChild(roleLabel);
+    roleGroup.appendChild(roleInput);
+
+    const emailGroup = createElement("div", { className: "form-group" });
+    const emailLabel = createElement("label", { text: "Halo email" });
+    const emailInput = createElement("input") as HTMLInputElement;
+    emailInput.type = "email";
+    emailInput.placeholder = "e.g. name@halopowered.com";
+    emailGroup.appendChild(emailLabel);
+    emailGroup.appendChild(emailInput);
+
+    const rateGroup = createElement("div", { className: "form-group" });
+    const rateLabel = createElement("label", { text: "Default rate" });
+    const rateInput = createElement("input") as HTMLInputElement;
+    rateInput.type = "number";
+    rateInput.min = "0";
+    rateInput.step = "1";
+    rateInput.placeholder = "70";
+    rateGroup.appendChild(rateLabel);
+    rateGroup.appendChild(rateInput);
+
+    const actions = createElement("div", { className: "form-actions" });
+    const submitBtn = createElement("button", {
+      className: "btn primary",
+      text: existing ? "Save changes" : "Save resource",
+    }) as HTMLButtonElement;
+    submitBtn.type = "submit";
+    const resetBtn = createElement("button", {
+      className: "btn ghost",
+      text: "Clear",
+    }) as HTMLButtonElement;
+    resetBtn.type = "button";
+
+    actions.appendChild(submitBtn);
+    actions.appendChild(resetBtn);
+
+    form.appendChild(nameGroup);
+    form.appendChild(roleGroup);
+    form.appendChild(emailGroup);
+    form.appendChild(rateGroup);
+    form.appendChild(actions);
+
+    if (existing) {
+      nameInput.value = existing.name;
+      roleInput.value = existing.mercerRole;
+      emailInput.value = existing.haloEmail ?? "";
+      rateInput.value = String(existing.defaultRate ?? "");
+    }
+
+    function closeModal() {
+      overlay.remove();
+    }
+
+    overlay.addEventListener("click", (event) => {
+      if (event.target === overlay) {
+        closeModal();
+      }
+    });
+    closeBtn.addEventListener("click", () => {
+      closeModal();
+    });
+
+    resetBtn.addEventListener("click", () => {
+      nameInput.value = "";
+      roleInput.value = "";
+      emailInput.value = "";
+      rateInput.value = "";
+      nameInput.focus();
+    });
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+
+      const name = nameInput.value.trim();
+      const mercerRole = roleInput.value.trim();
+      const haloEmail = emailInput.value.trim() || null;
+      const defaultRate = Number(rateInput.value || "0");
+
+      if (!name) {
+        alert("Please enter a resource name.");
+        return;
+      }
+
+      if (existing) {
+        if (!supabase) {
+          resources = resources.map((r) =>
+            r.id === existing.id ? { ...r, name, mercerRole, defaultRate, haloEmail } : r,
+          );
+        } else {
+          const { error } = await supabase
+            .from("resources")
+            .update({
+              name,
+              mercer_role: mercerRole,
+              default_rate: defaultRate,
+              halo_email: haloEmail,
+            })
+            .eq("id", existing.id);
+          if (error) {
+            alert(`Error updating resource: ${error.message}`);
+            return;
+          }
+
+          resources = resources.map((r) =>
+            r.id === existing.id ? { ...r, name, mercerRole, defaultRate, haloEmail } : r,
+          );
+        }
+      } else {
+        if (!supabase) {
+          resources.push({
+            id: resourceIdCounter++,
+            name,
+            mercerRole,
+            defaultRate,
+            haloEmail,
+          });
+        } else {
+          const { data, error } = await supabase
+            .from("resources")
+            .insert({
+              name,
+              mercer_role: mercerRole,
+              default_rate: defaultRate,
+              halo_email: haloEmail,
+            })
+            .select("id, name, mercer_role, default_rate, halo_email")
+            .single();
+          if (error || !data) {
+            alert(`Error creating resource: ${error?.message ?? "Unknown error"}`);
+            return;
+          }
+          resources.push({
+            id: data.id,
+            name: data.name,
+            mercerRole: data.mercer_role,
+            defaultRate: data.default_rate,
+            haloEmail: data.halo_email ?? null,
+          });
+        }
+      }
+
+      closeModal();
+      render();
+    });
+
+    modalBody.appendChild(form);
+    modal.appendChild(modalBody);
+    overlay.appendChild(modal);
+    document.body.appendChild(overlay);
+    nameInput.focus();
+  }
+
+  addBtn.addEventListener("click", () => {
+    openResourceModal();
+  });
+
+  let currentPage = 1;
+  const pageSize = 20;
+
+  function openDeleteResourceModal(resource: Resource) {
+    const overlay = createElement("div", { className: "modal-overlay" });
+    const modal = createElement("div", { className: "modal modal-danger" });
+
+    const header = createElement("div", { className: "modal-header" });
+    const title = createElement("h3", {
+      className: "modal-title",
+      text: "Remove resource",
+    });
+    const closeBtn = createElement("button", {
+      className: "modal-close",
+      text: "×",
+    }) as HTMLButtonElement;
+    closeBtn.type = "button";
+    header.appendChild(title);
+    header.appendChild(closeBtn);
+
+    const body = createElement("div", { className: "modal-body" });
+    const message = createElement("p", {
+      className: "modal-warning-text",
+      text: `Are you sure you want to remove ${resource.name}? This will not affect existing project team members, but it will no longer appear as a predefined resource.`,
+    });
+
+    const actions = createElement("div", { className: "form-actions modal-actions" });
+    const cancelBtn = createElement("button", {
+      className: "btn ghost",
+      text: "Cancel",
+    }) as HTMLButtonElement;
+    cancelBtn.type = "button";
+    const confirmBtn = createElement("button", {
+      className: "btn danger",
+      text: "Remove resource",
+    }) as HTMLButtonElement;
+    confirmBtn.type = "button";
+
+    actions.appendChild(cancelBtn);
+    actions.appendChild(confirmBtn);
+
+    body.appendChild(message);
+    body.appendChild(actions);
+
+    modal.appendChild(header);
+    modal.appendChild(body);
+    overlay.appendChild(modal);
+    document.body.appendChild(overlay);
+
+    function closeModal() {
+      overlay.remove();
+    }
+
+    overlay.addEventListener("click", (event) => {
+      if (event.target === overlay) {
+        closeModal();
+      }
+    });
+    closeBtn.addEventListener("click", () => {
+      closeModal();
+    });
+    cancelBtn.addEventListener("click", () => {
+      closeModal();
+    });
+
+    confirmBtn.addEventListener("click", async () => {
+      if (supabase) {
+        const { error } = await supabase.from("resources").delete().eq("id", resource.id);
+        if (error) {
+          alert(`Error deleting resource: ${error.message}`);
+          return;
+        }
+      }
+      resources = resources.filter((r) => r.id !== resource.id);
+      closeModal();
+      render();
+    });
+  }
+
+  const controlsRow = createElement("div", { className: "resources-controls" });
+  const searchInput = createElement("input") as HTMLInputElement;
+  searchInput.type = "search";
+  searchInput.placeholder = "Search by name or email";
+  searchInput.className = "resources-search";
+
+  const roleFilterSelect = createElement("select") as HTMLSelectElement;
+  roleFilterSelect.className = "resources-filter";
+  const allOption = createElement("option", { text: "All roles" }) as HTMLOptionElement;
+  allOption.value = "";
+  roleFilterSelect.appendChild(allOption);
+  const uniqueRoles = Array.from(
+    new Set(resources.map((r) => r.mercerRole).filter((r) => r && r.trim().length > 0)),
+  ).sort();
+  uniqueRoles.forEach((role) => {
+    const opt = createElement("option", { text: role }) as HTMLOptionElement;
+    opt.value = role;
+    roleFilterSelect.appendChild(opt);
+  });
+
+  controlsRow.appendChild(searchInput);
+  controlsRow.appendChild(roleFilterSelect);
+  section.appendChild(controlsRow);
+
+  const tableWrapper = createElement("div", { className: "table-wrapper" });
+  const tableScroll = createElement("div", { className: "table-scroll" });
+  const table = document.createElement("table");
+
+  const thead = document.createElement("thead");
+  const headerRowTable = document.createElement("tr");
+  ["Name", "Mercer role", "Halo email", "Default rate"].forEach((label) => {
+    const th = document.createElement("th");
+    th.textContent = label;
+    if (label === "Default rate") {
+      th.classList.add("cell-right");
+    }
+    headerRowTable.appendChild(th);
+  });
+  const actionsHeader = document.createElement("th");
+  actionsHeader.className = "cell-actions actions-header";
+  const gearBtn = createElement("button", {
+    className: "icon-button",
+    text: "⚙",
+  }) as HTMLButtonElement;
+  gearBtn.type = "button";
+  actionsHeader.appendChild(gearBtn);
+  headerRowTable.appendChild(actionsHeader);
+  thead.appendChild(headerRowTable);
+  table.appendChild(thead);
+
+  const tbody = document.createElement("tbody");
+
+  function closeAllActionMenus() {
+    const openMenus = document.querySelectorAll<HTMLElement>(".actions-menu.visible");
+    openMenus.forEach((menuEl) => menuEl.classList.remove("visible"));
+  }
+
+  function renderRows() {
+    tbody.innerHTML = "";
+
+    const query = searchInput.value.trim().toLowerCase();
+    const roleFilter = roleFilterSelect.value;
+
+    const filtered = resources.filter((resource) => {
+      const matchesQuery =
+        !query ||
+        resource.name.toLowerCase().includes(query) ||
+        (resource.haloEmail ?? "").toLowerCase().includes(query);
+      const matchesRole = !roleFilter || resource.mercerRole === roleFilter;
+      return matchesQuery && matchesRole;
+    });
+
+    const total = filtered.length;
+
+    if (currentPage < 1) currentPage = 1;
+    const maxPage = Math.max(1, Math.ceil(total / pageSize));
+    if (currentPage > maxPage) currentPage = maxPage;
+
+    if (filtered.length === 0) {
+      const emptyRow = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 5;
+      td.textContent = "No resources match your filters.";
+      td.className = "empty-state";
+      emptyRow.appendChild(td);
+      tbody.appendChild(emptyRow);
+      return;
+    }
+
+    const startIndex = (currentPage - 1) * pageSize;
+    const pageItems = filtered.slice(startIndex, startIndex + pageSize);
+
+    pageItems.forEach((resource) => {
+      const row = document.createElement("tr");
+
+      const nameTd = document.createElement("td");
+      nameTd.textContent = resource.name;
+      row.appendChild(nameTd);
+
+      const roleTd = document.createElement("td");
+      roleTd.textContent = resource.mercerRole || "—";
+      row.appendChild(roleTd);
+
+      const emailTd = document.createElement("td");
+      emailTd.textContent = resource.haloEmail || "—";
+      row.appendChild(emailTd);
+
+      const rateTd = document.createElement("td");
+      rateTd.textContent = (resource.defaultRate ?? 0).toFixed(2);
+      rateTd.classList.add("cell-right");
+      row.appendChild(rateTd);
+
+      const actionsTd = document.createElement("td");
+      actionsTd.className = "cell-actions";
+      const menuWrapper = createElement("div", { className: "actions-menu-wrapper" });
+      const menuTrigger = createElement("button", {
+        className: "icon-button",
+        text: "⋮",
+      }) as HTMLButtonElement;
+      menuTrigger.type = "button";
+
+      const menu = createElement("div", { className: "actions-menu" });
+      const editAction = createElement("button", {
+        className: "actions-menu-item",
+        text: "Edit",
+      }) as HTMLButtonElement;
+      const deleteAction = createElement("button", {
+        className: "actions-menu-item actions-menu-item-danger",
+        text: "Remove",
+      }) as HTMLButtonElement;
+
+      editAction.type = "button";
+      deleteAction.type = "button";
+
+      editAction.addEventListener("click", () => {
+        openResourceModal(resource);
+      });
+
+      deleteAction.addEventListener("click", async () => {
+        closeAllActionMenus();
+        openDeleteResourceModal(resource);
+      });
+
+      menu.appendChild(editAction);
+      menu.appendChild(deleteAction);
+
+      menuTrigger.addEventListener("click", (event) => {
+        event.stopPropagation();
+        const willOpen = !menu.classList.contains("visible");
+        closeAllActionMenus();
+        if (willOpen) {
+          menu.classList.add("visible");
+        }
+      });
+
+      menu.addEventListener("click", (event) => {
+        event.stopPropagation();
+      });
+
+      menuWrapper.appendChild(menuTrigger);
+      menuWrapper.appendChild(menu);
+      actionsTd.appendChild(menuWrapper);
+      row.appendChild(actionsTd);
+
+      tbody.appendChild(row);
+    });
+  }
+
+  renderRows();
+  document.addEventListener("click", () => {
+    closeAllActionMenus();
+  });
+
+  searchInput.addEventListener("input", () => {
+    currentPage = 1;
+    renderRows();
+  });
+
+  roleFilterSelect.addEventListener("change", () => {
+    currentPage = 1;
+    renderRows();
+  });
+
+  table.appendChild(tbody);
+  tableScroll.appendChild(table);
+  tableWrapper.appendChild(tableScroll);
+  section.appendChild(tableWrapper);
+
+  const pager = createElement("div", { className: "pager" });
+  const pagerInfo = createElement("span", { className: "pager-info" });
+  const pagerControls = createElement("div", { className: "pager-controls" });
+  const prevBtn = createElement("button", {
+    className: "pager-button",
+    text: "Previous",
+  }) as HTMLButtonElement;
+  prevBtn.type = "button";
+  const nextBtn = createElement("button", {
+    className: "pager-button",
+    text: "Next",
+  }) as HTMLButtonElement;
+  nextBtn.type = "button";
+
+  pagerControls.appendChild(prevBtn);
+  pagerControls.appendChild(nextBtn);
+  pager.appendChild(pagerInfo);
+  pager.appendChild(pagerControls);
+  section.appendChild(pager);
+
+  function updatePager() {
+    const query = searchInput.value.trim().toLowerCase();
+    const roleFilter = roleFilterSelect.value;
+    const filtered = resources.filter((resource) => {
+      const matchesQuery =
+        !query ||
+        resource.name.toLowerCase().includes(query) ||
+        (resource.haloEmail ?? "").toLowerCase().includes(query);
+      const matchesRole = !roleFilter || resource.mercerRole === roleFilter;
+      return matchesQuery && matchesRole;
+    });
+    const total = filtered.length;
+    const maxPage = Math.max(1, Math.ceil(total / pageSize));
+    if (currentPage > maxPage) currentPage = maxPage;
+    const start = total === 0 ? 0 : (currentPage - 1) * pageSize + 1;
+    const end = Math.min(currentPage * pageSize, total);
+
+    pagerInfo.textContent =
+      total === 0
+        ? "No resources"
+        : `Showing ${start}–${end} of ${total} resources · Page ${currentPage} of ${maxPage}`;
+
+    prevBtn.disabled = currentPage <= 1;
+    nextBtn.disabled = currentPage >= maxPage;
+  }
+
+  prevBtn.addEventListener("click", () => {
+    if (currentPage <= 1) return;
+    currentPage -= 1;
+    renderRows();
+    updatePager();
+  });
+
+  nextBtn.addEventListener("click", () => {
+    const query = searchInput.value.trim().toLowerCase();
+    const roleFilter = roleFilterSelect.value;
+    const filtered = resources.filter((resource) => {
+      const matchesQuery =
+        !query ||
+        resource.name.toLowerCase().includes(query) ||
+        (resource.haloEmail ?? "").toLowerCase().includes(query);
+      const matchesRole = !roleFilter || resource.mercerRole === roleFilter;
+      return matchesQuery && matchesRole;
+    });
+    const maxPage = Math.max(1, Math.ceil(filtered.length / pageSize));
+    if (currentPage >= maxPage) return;
+    currentPage += 1;
+    renderRows();
+    updatePager();
+  });
+
+  updatePager();
+
+  return section;
+}
+
 function renderPortfoliosSection(): HTMLElement {
   const section = createElement("section");
 
   const header = createElement("div", { className: "panel-header" });
   header.appendChild(createElement("h2", { text: "Portfolios" }));
+  header.appendChild(
+    createElement("p", {
+      className: "panel-subtitle",
+      text: "Create and manage portfolios.",
+    }),
+  );
   section.appendChild(header);
 
   // Create / edit form
@@ -774,7 +1756,7 @@ function renderPortfoliosSection(): HTMLElement {
   form.appendChild(hiddenIdInput);
   form.appendChild(actions);
 
-  form.addEventListener("submit", (event) => {
+  form.addEventListener("submit", async (event) => {
     event.preventDefault();
 
     const name = nameInput.value.trim();
@@ -787,14 +1769,49 @@ function renderPortfoliosSection(): HTMLElement {
     }
 
     if (existingId != null) {
+      if (!supabase) {
+        projects = projects.map((project) =>
+          project.id === existingId ? { ...project, name, type } : project,
+        );
+        return;
+      }
+
+      const { error } = await supabase
+        .from("portfolios")
+        .update({ name, client })
+        .eq("id", existingId);
+      if (error) {
+        alert(`Error updating portfolio: ${error.message}`);
+        return;
+      }
+
       portfolios = portfolios.map((p) =>
         p.id === existingId ? { ...p, name, client } : p,
       );
     } else {
+      if (!supabase) {
+        projects.push({
+          id: projectIdCounter++,
+          name,
+          type,
+          portfolioId: selectedPortfolioId!,
+        });
+        return;
+      }
+
+      const { data, error } = await supabase
+        .from("portfolios")
+        .insert({ name, client })
+        .select("id, name, client")
+        .single();
+      if (error || !data) {
+        alert(`Error creating portfolio: ${error?.message ?? "Unknown error"}`);
+        return;
+      }
       const newPortfolio: Portfolio = {
-        id: portfolioIdCounter++,
-        name,
-        client,
+        id: data.id,
+        name: data.name,
+        client: data.client,
       };
       portfolios.push(newPortfolio);
       if (selectedPortfolioId == null) {
@@ -884,7 +1901,7 @@ function renderPortfoliosSection(): HTMLElement {
         text: "Delete",
       }) as HTMLButtonElement;
       deleteBtn.type = "button";
-      deleteBtn.addEventListener("click", () => {
+      deleteBtn.addEventListener("click", async () => {
         const relatedProjects = projects.filter(
           (project) => project.portfolioId === portfolio.id,
         );
@@ -896,6 +1913,14 @@ function renderPortfoliosSection(): HTMLElement {
           )
         ) {
           return;
+        }
+
+        if (supabase) {
+          const { error } = await supabase.from("portfolios").delete().eq("id", portfolio.id);
+          if (error) {
+            alert(`Error deleting portfolio: ${error.message}`);
+            return;
+          }
         }
 
         portfolios = portfolios.filter((p) => p.id !== portfolio.id);
@@ -930,6 +1955,12 @@ function renderProjectsSection(): HTMLElement {
 
   const header = createElement("div", { className: "panel-header" });
   header.appendChild(createElement("h2", { text: "Projects" }));
+  header.appendChild(
+    createElement("p", {
+      className: "panel-subtitle",
+      text: "Create and manage projects for a selected portfolio.",
+    }),
+  );
 
   const portfolioSelectWrap = createElement("div", { className: "form-group" });
   const portfolioLabel = createElement("label", { text: "Portfolio" });
@@ -1019,7 +2050,7 @@ function renderProjectsSection(): HTMLElement {
   form.appendChild(hiddenIdInput);
   form.appendChild(actions);
 
-  form.addEventListener("submit", (event) => {
+  form.addEventListener("submit", async (event) => {
     event.preventDefault();
 
     const name = nameInput.value.trim();
@@ -1032,15 +2063,33 @@ function renderProjectsSection(): HTMLElement {
     }
 
     if (existingId != null) {
+      const { error } = await supabase
+        .from("projects")
+        .update({ name, type })
+        .eq("id", existingId);
+      if (error) {
+        alert(`Error updating project: ${error.message}`);
+        return;
+      }
+
       projects = projects.map((project) =>
         project.id === existingId ? { ...project, name, type } : project,
       );
     } else {
+      const { data, error } = await supabase
+        .from("projects")
+        .insert({ name, type, portfolio_id: selectedPortfolioId! })
+        .select("id, name, type, portfolio_id")
+        .single();
+      if (error || !data) {
+        alert(`Error creating project: ${error?.message ?? "Unknown error"}`);
+        return;
+      }
       projects.push({
-        id: projectIdCounter++,
-        name,
-        type,
-        portfolioId: selectedPortfolioId!,
+        id: data.id,
+        name: data.name,
+        type: data.type as ProjectType,
+        portfolioId: data.portfolio_id,
       });
     }
 
@@ -1121,9 +2170,16 @@ function renderProjectsSection(): HTMLElement {
         text: "Delete",
       }) as HTMLButtonElement;
       deleteBtn.type = "button";
-      deleteBtn.addEventListener("click", () => {
+      deleteBtn.addEventListener("click", async () => {
         if (!confirm("Are you sure you want to delete this project?")) {
           return;
+        }
+        if (supabase) {
+          const { error } = await supabase.from("projects").delete().eq("id", project.id);
+          if (error) {
+            alert(`Error deleting project: ${error.message}`);
+            return;
+          }
         }
         projects = projects.filter((p) => p.id !== project.id);
         render();
