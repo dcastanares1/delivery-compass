@@ -7,6 +7,8 @@ interface Portfolio {
   id: number;
   name: string;
   client: string;
+  clientManager: string | null;
+  technicalClientManager: string | null;
 }
 
 type FundingType = "CAPEX" | "OPEX" | "CAPEX - OPEX";
@@ -19,9 +21,12 @@ interface Project {
   name: string;
   type: ProjectType;
   portfolioId: number;
-  description: string | null;
   sowEndDate: string | null; // YYYY-MM-DD (SOW active end date)
   funding: FundingType | null;
+  sowLink: string | null;
+  hubspotDeal: string | null;
+  netsuiteProjectCode: string | null;
+  currentSowAmount: number | null;
   techStack: string | null;
   methodology: MethodologyType | null;
   scopeTimeline: StatusColor | null;
@@ -123,7 +128,7 @@ let projects: Project[] = [];
 let resources: Resource[] = [];
 let selectedPortfolioId: number | null = null;
 let selectedProjectId: number | null = null;
-let activeSection: SectionKey = "admin-portfolios";
+let activeSection: SectionKey = "overview";
 let settingsExpanded = true;
 let expandedPortfolioIds = new Set<number>();
 /** "last-year" | null (This Year) | 1–4 (Q1–Q4 of current year). Same semantics as portfolioOverviewQuarter. */
@@ -139,15 +144,25 @@ const STAKEHOLDERS_PAGE_SIZE = 10;
 let stakeholdersPage = 0;
 const TEAM_MEMBERS_PAGE_SIZE = 10;
 let teamMembersPage = 0;
+let linksSortKey: "name" | "url" = "name";
+let linksSortDir: "asc" | "desc" = "asc";
+let linksPage = 0;
+const LINKS_PAGE_SIZE = 10;
 let stakeholdersSortKey: "name" | "role" | "email" | "team" = "name";
 let stakeholdersSortDir: "asc" | "desc" = "asc";
 let teamMembersSortKey: "employeeName" | "mercerRole" | "billable" | "teamAllocation" | "sowAllocation" | "rate" | "cost" | "startDate" | "endDate" = "employeeName";
 let teamMembersSortDir: "asc" | "desc" = "asc";
 let resourcesSortKey: "name" | "mercerRole" | "haloEmail" | "defaultRate" = "name";
 let resourcesSortDir: "asc" | "desc" = "asc";
-let portfolioProjectsSortKey: "name" | "funding" | "revenue" | "cost" | "margin" | "roi" | "sow" = "name";
+let portfolioProjectsSortKey: "name" | "funding" | "revenue" | "cost" | "margin" | "roi" | "sow" | "sowEndDate" = "name";
 let portfolioProjectsSortDir: "asc" | "desc" = "asc";
 const PROJECTS_PAGE_SIZE = 10;
+
+let dashboardPortfoliosSortKey: "name" | "client" | "revenue" | "cost" | "margin" | "roi" | "projects" = "revenue";
+let dashboardPortfoliosSortDir: "asc" | "desc" = "desc";
+let dashboardPortfoliosPage = 0;
+const DASHBOARD_PORTFOLIOS_PAGE_SIZE = 10;
+
 interface UsefulLink {
   id: number;
   name: string;
@@ -415,8 +430,8 @@ function render() {
 
 async function hydrateFromSupabase() {
   if (!supabase) return;
-  const [{ data: portfoliosData }, { data: teamData }, { data: resourcesData }] = await Promise.all([
-    supabase.from("portfolios").select("id, name, client").order("id", { ascending: true }),
+  const [portfoliosResult, { data: teamData }, { data: resourcesData }] = await Promise.all([
+    supabase.from("portfolios").select("id, name, client, client_manager, technical_client_manager").order("id", { ascending: true }),
     supabase
       .from("project_team_members")
       .select(
@@ -429,11 +444,19 @@ async function hydrateFromSupabase() {
       .order("id", { ascending: true }),
   ]);
 
+  let portfoliosData = portfoliosResult.data;
+  if (portfoliosResult.error) {
+    const fallback = await supabase.from("portfolios").select("id, name, client").order("id", { ascending: true });
+    portfoliosData = fallback.data;
+  }
+  type PortfolioRow = { id: number; name: string; client: string; client_manager?: string | null; technical_client_manager?: string | null };
   portfolios =
-    portfoliosData?.map((row) => ({
+    portfoliosData?.map((row: PortfolioRow) => ({
       id: row.id,
       name: row.name,
       client: row.client,
+      clientManager: row.client_manager ?? null,
+      technicalClientManager: row.technical_client_manager ?? null,
     })) ?? [];
 
   // Load projects: try with extra columns first; if they don't exist yet, load without them
@@ -443,14 +466,13 @@ async function hydrateFromSupabase() {
         name: string;
         type: string;
         portfolio_id: number;
-        description?: string | null;
         sow_end_date?: string | null;
         funding?: string | null;
       }[]
     | null = null;
   const withDesc = await supabase
     .from("projects")
-    .select("id, name, type, portfolio_id, description, sow_end_date, funding, tech_stack, methodology, scope_timeline, risks, capacity_vs_plan, overall_status_description, delivery_highlights, path_to_green, risks_summary")
+    .select("id, name, type, portfolio_id, sow_end_date, funding, sow_link, hubspot_deal, netsuite_project_code, current_sow_amount, tech_stack, methodology, scope_timeline, risks, capacity_vs_plan, overall_status_description, delivery_highlights, path_to_green, risks_summary")
     .order("id", { ascending: true });
   if (withDesc.error) {
     const withoutDesc = await supabase
@@ -463,8 +485,9 @@ async function hydrateFromSupabase() {
   }
   type ProjectRow = {
     id: number; name: string; type: string; portfolio_id: number;
-    description?: string | null; sow_end_date?: string | null; funding?: string | null; tech_stack?: string | null;
-    methodology?: string | null; scope_timeline?: string | null; risks?: string | null; capacity_vs_plan?: string | null;
+    sow_end_date?: string | null; funding?: string | null; sow_link?: string | null;
+    hubspot_deal?: string | null; netsuite_project_code?: string | null; current_sow_amount?: number | null;
+    tech_stack?: string | null; methodology?: string | null; scope_timeline?: string | null; risks?: string | null; capacity_vs_plan?: string | null;
     overall_status_description?: string | null; delivery_highlights?: string | null; path_to_green?: string | null; risks_summary?: string | null;
   };
   const toMethodology = (v: string | null | undefined): MethodologyType | null =>
@@ -477,9 +500,12 @@ async function hydrateFromSupabase() {
       name: row.name,
       type: row.type as ProjectType,
       portfolioId: row.portfolio_id,
-      description: row.description ?? null,
       sowEndDate: (row.sow_end_date ?? null) as string | null,
       funding: (row.funding === "CAPEX" || row.funding === "OPEX" || row.funding === "CAPEX - OPEX" ? row.funding : null) as FundingType | null,
+      sowLink: row.sow_link ?? null,
+      hubspotDeal: row.hubspot_deal ?? null,
+      netsuiteProjectCode: row.netsuite_project_code ?? null,
+      currentSowAmount: row.current_sow_amount != null ? Number(row.current_sow_amount) : null,
       techStack: row.tech_stack ?? null,
       methodology: toMethodology(row.methodology),
       scopeTimeline: toStatusColor(row.scope_timeline),
@@ -541,6 +567,37 @@ async function hydrateFromSupabase() {
     projectStakeholders = [];
   }
 
+  try {
+    const { data: linksData } = await supabase
+      .from("project_links")
+      .select("id, project_id, name, url")
+      .order("id", { ascending: true });
+    projectLinks =
+      (linksData as { id: number; project_id: number; name: string | null; url: string }[] | null)?.map((row) => ({
+        id: Number(row.id),
+        projectId: Number(row.project_id),
+        name: row.name ?? "",
+        url: row.url ?? "",
+      })) ?? [];
+  } catch {
+    projectLinks = [];
+  }
+
+  try {
+    const { data: usefulLinksData } = await supabase
+      .from("useful_links")
+      .select("id, name, url")
+      .order("id", { ascending: true });
+    usefulLinks =
+      (usefulLinksData as { id: number; name: string | null; url: string }[] | null)?.map((row) => ({
+        id: Number(row.id),
+        name: row.name ?? "",
+        url: row.url ?? "",
+      })) ?? [];
+  } catch {
+    usefulLinks = [];
+  }
+
   forecastByMemberAndMonth = new Map();
   try {
     const { data: forecastData, error: forecastError } = await supabase
@@ -555,7 +612,7 @@ async function hydrateFromSupabase() {
         });
       });
     }
-    // If table does not exist (404/42P01), forecast stays empty; run supabase_forecast_table.sql to create it
+    // If table does not exist (404/42P01), forecast stays empty; create the forecast table in Supabase if needed
   } catch {
     // Table may not exist yet
   }
@@ -565,8 +622,9 @@ async function hydrateFromSupabase() {
   teamMemberIdCounter = projectTeamMembers.reduce((max, m) => Math.max(max, m.id), 0) + 1;
   resourceIdCounter = resources.reduce((max, r) => Math.max(max, r.id), 0) + 1;
 
-  if (selectedPortfolioId == null && portfolios.length > 0) {
-    selectedPortfolioId = portfolios[0].id;
+  if (portfolios.length > 0) {
+    if (selectedPortfolioId == null) selectedPortfolioId = portfolios[0].id;
+    activeSection = "overview";
   }
 
   app.innerHTML = "";
@@ -637,7 +695,7 @@ function renderSidebar(): HTMLElement {
       "[&_summary]:rounded-none [&_a]:rounded-none",
   });
 
-  type SidebarIconKind = "dashboard" | "portfolios" | "projects" | "resources";
+  type SidebarIconKind = "dashboard" | "portfolios" | "projects" | "resources" | "links";
   function createSidebarIcon(kind: SidebarIconKind): HTMLElement {
     const span = document.createElement("span");
     span.className = "inline-flex items-center justify-center mr-2 text-inherit";
@@ -672,7 +730,7 @@ function renderSidebar(): HTMLElement {
         r.setAttribute("rx", "1");
         svg.appendChild(r);
       });
-    } else {
+    } else if (kind === "resources") {
       const c = document.createElementNS(svgNS, "circle");
       c.setAttribute("cx", "10");
       c.setAttribute("cy", "7");
@@ -681,6 +739,18 @@ function renderSidebar(): HTMLElement {
       p.setAttribute("d", "M4.5 15.5a5.5 5.5 0 0 1 11 0");
       svg.appendChild(c);
       svg.appendChild(p);
+    } else if (kind === "links") {
+      const circle = document.createElementNS(svgNS, "circle");
+      circle.setAttribute("cx", "7");
+      circle.setAttribute("cy", "7");
+      circle.setAttribute("r", "2.5");
+      const path = document.createElementNS(svgNS, "path");
+      path.setAttribute(
+        "d",
+        "M11 7h2.5A3.5 3.5 0 1 1 11 13h-1m2-6h-1A3.5 3.5 0 1 0 11 13",
+      );
+      svg.appendChild(circle);
+      svg.appendChild(path);
     }
     span.appendChild(svg);
     return span;
@@ -717,15 +787,44 @@ function renderSidebar(): HTMLElement {
 
   portfolios.forEach((portfolio) => {
     const expanded = expandedPortfolioIds.has(portfolio.id);
-    const details = document.createElement("details");
-    details.open = expanded;
-    const summary = document.createElement("summary");
-    summary.className =
-      "cursor-pointer " +
+    const li = document.createElement("li");
+
+    const header = document.createElement("a");
+    header.href = "#";
+    header.className =
+      "flex items-center gap-2 " +
       (activeSection === "portfolio-details" && selectedPortfolioId === portfolio.id ? "menu-active" : "");
-    summary.addEventListener("click", (e) => {
+
+    const branch = createElement("span", {
+      className: "w-3 h-px bg-slate-200 shrink-0",
+    });
+    header.appendChild(branch);
+    header.appendChild(createSidebarIcon("portfolios"));
+    const label = document.createElement("span");
+    label.className = "whitespace-nowrap";
+    label.textContent = `${portfolio.name} - ${portfolio.client}`;
+    header.appendChild(label);
+
+    const chevron = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    chevron.setAttribute("viewBox", "0 0 20 20");
+    chevron.setAttribute(
+      "class",
+      "ml-auto w-3.5 h-3.5 shrink-0 text-slate-400 transition-transform duration-150 " +
+        (expanded ? "rotate-180" : "rotate-0"),
+    );
+    chevron.setAttribute("aria-hidden", "true");
+    const chevronPath = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    chevronPath.setAttribute("fill", "currentColor");
+    chevronPath.setAttribute("d", "M5.5 8L10 12.5 14.5 8z");
+    chevron.appendChild(chevronPath);
+    header.appendChild(chevron);
+
+    header.addEventListener("click", (e) => {
       e.preventDefault();
-      if (expandedPortfolioIds.has(portfolio.id)) {
+      const alreadyViewingThisPortfolio =
+        activeSection === "portfolio-details" && selectedPortfolioId === portfolio.id;
+      const expanded = expandedPortfolioIds.has(portfolio.id);
+      if (alreadyViewingThisPortfolio && expanded) {
         expandedPortfolioIds.delete(portfolio.id);
       } else {
         expandedPortfolioIds.add(portfolio.id);
@@ -735,40 +834,41 @@ function renderSidebar(): HTMLElement {
       }
       render();
     });
-    const label = document.createElement("span");
-    label.className = "whitespace-nowrap";
-    label.textContent = `${portfolio.name} - ${portfolio.client}`;
-    summary.appendChild(label);
-    details.appendChild(summary);
-    const subUl = document.createElement("ul");
-    // Indent guides for submenu (Tailwind utilities only)
-    subUl.className = "pl-4 ml-2 border-l border-slate-200";
-    const relatedProjects = projects.filter((p) => p.portfolioId === portfolio.id);
-    relatedProjects.forEach((project) => {
+
+    li.appendChild(header);
+
+    if (expanded) {
+      const subUl = document.createElement("ul");
+      subUl.className = "pl-4 ml-2 border-l border-slate-200";
+      const relatedProjects = projects
+        .filter((p) => p.portfolioId === portfolio.id)
+        .sort((a, b) => a.name.localeCompare(b.name));
+      relatedProjects.forEach((project) => {
       const projLi = document.createElement("li");
       const projLink = document.createElement("a");
       projLink.href = "#";
       projLink.className =
         "flex items-center gap-2 " +
         (activeSection === "project-details" && selectedProjectId === project.id ? "menu-active" : "");
-      const branch = createElement("span", {
+      const branchInner = createElement("span", {
         className: "w-3 h-px bg-slate-200 shrink-0",
       });
-      projLink.appendChild(branch);
+      projLink.appendChild(branchInner);
+      projLink.appendChild(createSidebarIcon("projects"));
       projLink.appendChild(document.createTextNode(project.name));
-      projLink.addEventListener("click", (e) => {
-        e.preventDefault();
-        selectedPortfolioId = portfolio.id;
-        selectedProjectId = project.id;
-        activeSection = "project-details";
-        render();
+        projLink.addEventListener("click", (e) => {
+          e.preventDefault();
+          selectedPortfolioId = portfolio.id;
+          selectedProjectId = project.id;
+          activeSection = "project-details";
+          render();
+        });
+        projLi.appendChild(projLink);
+        subUl.appendChild(projLi);
       });
-      projLi.appendChild(projLink);
-      subUl.appendChild(projLi);
-    });
-    details.appendChild(subUl);
-    const li = document.createElement("li");
-    li.appendChild(details);
+      li.appendChild(subUl);
+    }
+
     menu.appendChild(li);
   });
 
@@ -777,21 +877,8 @@ function renderSidebar(): HTMLElement {
   settingsTitleLi.className = "menu-title pt-3 text-slate-500 text-[0.65rem] font-semibold tracking-widest uppercase";
   settingsTitleLi.textContent = "Settings";
   menu.appendChild(settingsTitleLi);
-  const settingsLi = document.createElement("li");
-  const settingsDetails = document.createElement("details");
-  settingsDetails.open = settingsExpanded;
-  const settingsSummary = document.createElement("summary");
-  settingsSummary.className = "cursor-pointer";
-  settingsSummary.textContent = "Settings";
-  settingsSummary.addEventListener("click", (e) => {
-    e.preventDefault();
-    settingsExpanded = !settingsExpanded;
-    render();
-  });
-  settingsDetails.appendChild(settingsSummary);
   const settingsUl = document.createElement("ul");
-  // Indent guides for submenu (Tailwind utilities only)
-  settingsUl.className = "pl-4 ml-2 border-l border-slate-200";
+  settingsUl.className = "mt-1 space-y-0.5";
   for (const item of [
     { section: "admin-portfolios" as const, label: "Portfolios", icon: "portfolios" as const },
     { section: "admin-projects" as const, label: "Projects", icon: "projects" as const },
@@ -815,9 +902,7 @@ function renderSidebar(): HTMLElement {
     sli.appendChild(a);
     settingsUl.appendChild(sli);
   }
-  settingsDetails.appendChild(settingsUl);
-  settingsLi.appendChild(settingsDetails);
-  menu.appendChild(settingsLi);
+  menu.appendChild(settingsUl);
 
   // Help
   const helpTitleLi = document.createElement("li");
@@ -827,8 +912,13 @@ function renderSidebar(): HTMLElement {
   const helpLi = document.createElement("li");
   const helpLink = document.createElement("a");
   helpLink.href = "#";
-  helpLink.className = activeSection === "help-links" ? "menu-active" : "";
-  helpLink.textContent = "Useful links";
+  helpLink.className = "flex items-center gap-2 " + (activeSection === "help-links" ? "menu-active" : "");
+  const helpBranch = createElement("span", {
+    className: "w-3 h-px bg-slate-200 shrink-0",
+  });
+  helpLink.appendChild(helpBranch);
+  helpLink.appendChild(createSidebarIcon("links"));
+  helpLink.appendChild(document.createTextNode("Useful Links"));
   helpLink.addEventListener("click", (e) => {
     e.preventDefault();
     activeSection = "help-links";
@@ -843,9 +933,22 @@ function renderSidebar(): HTMLElement {
   sidebar.appendChild(nav);
 
   const footer = createElement("div", {
-    className: "mt-auto pt-4 px-5 border-t border-slate-200 text-[0.8rem] text-slate-500",
-    text: "v0.1 · Draft",
+    className: "mt-auto pt-4 px-5 border-t border-slate-200 text-[0.8rem] text-slate-500 text-center",
   });
+  {
+    const today = new Date();
+    let footerText = today.toLocaleDateString("es-ES", {
+      weekday: "long",
+      day: "numeric",
+      month: "long",
+      year: "numeric",
+    });
+    // Capitalize each word (including accents) and use 'De' with capital D
+    footerText = footerText
+      .replace(/\b([a-záéíóúñ])/g, (m) => m.toUpperCase())
+      .replace(/\sde\s/gi, " De ");
+    footer.textContent = footerText;
+  }
   sidebar.appendChild(footer);
 
   return sidebar;
@@ -858,7 +961,7 @@ function renderTopBar(): HTMLElement {
   });
 
   const breadcrumbsWrap = createElement("nav", {
-    className: "breadcrumbs text-sm text-slate-500 min-w-0 flex-1",
+    className: "breadcrumbs text-xs text-slate-500 min-w-0 flex-1",
   });
   const breadcrumbsList = document.createElement("ul");
   function addBreadcrumbLi(content: string, isCurrent: boolean, goToSection?: SectionKey) {
@@ -909,15 +1012,33 @@ function renderTopBar(): HTMLElement {
     addBreadcrumbLi("Resources", true);
   } else if (activeSection === "help-links") {
     addBreadcrumbLi("Dashboard", false, "overview");
-    addBreadcrumbLi("Useful links", true);
+    addBreadcrumbLi("Useful Links", true);
   }
   breadcrumbsWrap.appendChild(breadcrumbsList);
   topbar.appendChild(breadcrumbsWrap);
 
   const right = createElement("div", { className: "flex items-center gap-2 shrink-0" });
+
+  const todayYMD = new Date().toISOString().slice(0, 10);
+  const in30Days = new Date();
+  in30Days.setDate(in30Days.getDate() + 30);
+  const in30DaysYMD = in30Days.toISOString().slice(0, 10);
+  const projectsSowEndingSoon = projects.filter((p) => {
+    const end = p.sowEndDate;
+    if (!end) return false;
+    return end >= todayYMD && end <= in30DaysYMD;
+  });
+  const allocationsEndingSoon = projectTeamMembers.filter((m) => {
+    const end = m.assignmentEndDate;
+    if (!end) return false;
+    return end >= todayYMD && end <= in30DaysYMD;
+  });
+  const totalNotificationCount = projectsSowEndingSoon.length + allocationsEndingSoon.length;
+
+  const notificationDropdown = createElement("div", { className: "dropdown dropdown-end" });
   const notificationBtn = createElement("button", {
     className:
-      "btn btn-ghost btn-sm btn-circle size-9 min-h-9 h-9 w-9 p-0 rounded-none " +
+      "btn btn-ghost btn-sm btn-circle size-9 min-h-9 h-9 w-9 p-0 rounded-none relative " +
       "hover:bg-slate-100 active:bg-slate-200 border border-transparent hover:border-slate-200",
   }) as HTMLButtonElement;
   notificationBtn.type = "button";
@@ -935,7 +1056,149 @@ function renderTopBar(): HTMLElement {
   );
   bellSvg.appendChild(bellPath);
   notificationBtn.appendChild(bellSvg);
-  right.appendChild(notificationBtn);
+  if (totalNotificationCount > 0) {
+    const badge = createElement("span", {
+      className: "absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-red-500 px-1 text-[0.65rem] font-semibold text-white ring-2 ring-slate-50",
+    });
+    badge.textContent = String(totalNotificationCount);
+    notificationBtn.appendChild(badge);
+  }
+  const notifPanel = createElement("div", {
+    className:
+      "dropdown-content z-[100] mt-2 w-80 rounded-lg border border-slate-200 bg-white shadow-lg overflow-hidden",
+  });
+  const notifHeader = createElement("div", {
+    className: "flex items-center gap-2 px-3 py-2.5 border-b border-slate-200 bg-slate-50",
+  });
+  const notifIcon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  notifIcon.setAttribute("class", "w-4 h-4 shrink-0 text-slate-500");
+  notifIcon.setAttribute("fill", "none");
+  notifIcon.setAttribute("viewBox", "0 0 24 24");
+  notifIcon.setAttribute("stroke", "currentColor");
+  notifIcon.setAttribute("stroke-width", "2");
+  notifIcon.innerHTML = '<path stroke-linecap="round" stroke-linejoin="round" d="M12 6v6h4.5m4.5 0a9 9 0 11-18 0 9 9 0 0118 0z"/>';
+  notifHeader.appendChild(notifIcon);
+  notifHeader.appendChild(createElement("span", { className: "text-xs font-semibold text-slate-700", text: "Notifications" }));
+  notifPanel.appendChild(notifHeader);
+
+  const contractsSection = createElement("div", { className: "border-b border-slate-100" });
+  const contractsTitle = createElement("div", {
+    className: "px-3 py-2 text-[0.65rem] font-semibold uppercase tracking-wide text-slate-500 bg-slate-50/80",
+  });
+  contractsTitle.textContent = "Contracts ending soon";
+  contractsSection.appendChild(contractsTitle);
+  const notifList = createElement("div", { className: "max-h-48 overflow-y-auto" });
+  if (projectsSowEndingSoon.length === 0) {
+    notifList.appendChild(
+      createElement("p", { className: "px-3 py-3 text-xs text-slate-500", text: "No contracts ending in the next 30 days" }),
+    );
+  } else {
+    projectsSowEndingSoon.forEach((p) => {
+      const endDate = p.sowEndDate ? new Date(p.sowEndDate) : null;
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+      const diffMs = endDate ? endDate.getTime() - today.getTime() : 0;
+      const daysLeft = Math.max(0, Math.ceil(diffMs / (1000 * 60 * 60 * 24)));
+      const isUrgent = daysLeft < 15;
+      const portfolio = portfolios.find((pf) => pf.id === p.portfolioId);
+      const row = createElement("div", {
+        className:
+          "flex items-start gap-2 px-3 py-2.5 border-b border-slate-100 last:border-b-0 border-l-2 hover:bg-slate-50 cursor-pointer transition-colors " +
+          (isUrgent ? "border-l-red-500" : "border-l-amber-400"),
+      });
+      const left = createElement("div", { className: "min-w-0 flex-1" });
+      left.appendChild(createElement("div", { className: "text-xs font-medium text-slate-800 truncate", text: p.name }));
+      left.appendChild(createElement("div", { className: "text-[0.65rem] text-slate-500 truncate", text: portfolio ? `${portfolio.client} · ${portfolio.name}` : "" }));
+      row.appendChild(left);
+      const daysBadge = createElement("span", {
+        className:
+          "shrink-0 rounded-md px-2 py-0.5 text-[0.65rem] font-medium tabular-nums " +
+          (isUrgent ? "bg-red-100 text-red-800" : "bg-amber-100 text-amber-800"),
+      });
+      daysBadge.textContent = daysLeft <= 1 ? (daysLeft === 1 ? "1 day" : "Today") : `${daysLeft} days`;
+      row.appendChild(daysBadge);
+      row.addEventListener("click", () => {
+        notificationDropdown.classList.remove("dropdown-open");
+        selectedPortfolioId = p.portfolioId;
+        selectedProjectId = p.id;
+        activeSection = "project-details";
+        render();
+      });
+      notifList.appendChild(row);
+    });
+  }
+  contractsSection.appendChild(notifList);
+  notifPanel.appendChild(contractsSection);
+
+  const allocationsSection = createElement("div", {});
+  const allocationsTitle = createElement("div", {
+    className: "px-3 py-2 text-[0.65rem] font-semibold uppercase tracking-wide text-slate-500 bg-slate-50/80",
+  });
+  allocationsTitle.textContent = "Allocations ending soon";
+  allocationsSection.appendChild(allocationsTitle);
+  const allocList = createElement("div", { className: "max-h-48 overflow-y-auto" });
+  if (allocationsEndingSoon.length === 0) {
+    allocList.appendChild(
+      createElement("p", { className: "px-3 py-3 text-xs text-slate-500", text: "No resource allocations ending in the next 30 days" }),
+    );
+  } else {
+    allocationsEndingSoon.forEach((m) => {
+      const endDate = m.assignmentEndDate ? new Date(m.assignmentEndDate) : null;
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+      const diffMs = endDate ? endDate.getTime() - today.getTime() : 0;
+      const daysLeft = Math.max(0, Math.ceil(diffMs / (1000 * 60 * 60 * 24)));
+      const isUrgent = daysLeft < 15;
+      const project = projects.find((pr) => pr.id === m.projectId);
+      const row = createElement("div", {
+        className:
+          "flex items-start gap-2 px-3 py-2.5 border-b border-slate-100 last:border-b-0 border-l-2 hover:bg-slate-50 cursor-pointer transition-colors " +
+          (isUrgent ? "border-l-red-500" : "border-l-amber-400"),
+      });
+      const left = createElement("div", { className: "min-w-0 flex-1" });
+      left.appendChild(createElement("div", { className: "text-xs font-medium text-slate-800 truncate", text: m.employeeName }));
+      left.appendChild(
+        createElement("div", {
+          className: "text-[0.65rem] text-slate-500 truncate",
+          text: project ? `${project.name} · ${m.mercerRole}` : m.mercerRole,
+        }),
+      );
+      row.appendChild(left);
+      const daysBadge = createElement("span", {
+        className:
+          "shrink-0 rounded-md px-2 py-0.5 text-[0.65rem] font-medium tabular-nums " +
+          (isUrgent ? "bg-red-100 text-red-800" : "bg-amber-100 text-amber-800"),
+      });
+      daysBadge.textContent = daysLeft <= 1 ? (daysLeft === 1 ? "1 day" : "Today") : `${daysLeft} days`;
+      row.appendChild(daysBadge);
+      row.addEventListener("click", () => {
+        notificationDropdown.classList.remove("dropdown-open");
+        if (project) {
+          selectedPortfolioId = project.portfolioId;
+          selectedProjectId = project.id;
+          activeSection = "project-details";
+        } else {
+          activeSection = "admin-resources";
+        }
+        render();
+      });
+      allocList.appendChild(row);
+    });
+  }
+  allocationsSection.appendChild(allocList);
+  notifPanel.appendChild(allocationsSection);
+  notificationBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    notificationDropdown.classList.toggle("dropdown-open");
+    const close = () => {
+      notificationDropdown.classList.remove("dropdown-open");
+      document.removeEventListener("click", close);
+    };
+    setTimeout(() => document.addEventListener("click", close), 0);
+  });
+  notificationDropdown.appendChild(notificationBtn);
+  notificationDropdown.appendChild(notifPanel);
+  right.appendChild(notificationDropdown);
 
   const dropdown = createElement("div", { className: "dropdown dropdown-end" });
   const trigger = createElement("button", {
@@ -996,7 +1259,7 @@ function renderMainArea(): HTMLElement {
   let subtitleText = "";
   if (activeSection === "overview") {
     titleText = "Dashboard";
-    subtitleText = "Coming soon: delivery health and status metrics.";
+    subtitleText = "Portfolio's Overview";
   } else if (
     activeSection === "admin-portfolios" ||
     activeSection === "admin-projects" ||
@@ -1013,27 +1276,19 @@ function renderMainArea(): HTMLElement {
         ? "Create and manage portfolios."
         : activeSection === "admin-projects"
           ? "Create and manage projects for a selected portfolio."
-          : "Create and manage reusable resources for your projects.";
+          : "Create and manage resources for your projects.";
   } else if (activeSection === "portfolio-details") {
     const portfolio = portfolios.find((p) => p.id === selectedPortfolioId);
-    titleText = portfolio ? `${portfolio.client} · ${portfolio.name} · Overview` : "Portfolio details";
-    subtitleText = "";
+    titleText = portfolio ? `${portfolio.client} · ${portfolio.name}` : "Portfolio details";
+    subtitleText = portfolio ? "Overview" : "";
   } else if (activeSection === "project-details") {
     const currentProject =
       selectedProjectId != null ? projects.find((p) => p.id === selectedProjectId) : null;
-    titleText = `Project Details · ${currentProject?.name ?? "Project"}`;
-    subtitleText = "";
+    titleText = currentProject?.name ?? "Project";
+    subtitleText = "Project Details";
   }
-  const projectDetailsSowActive =
-    activeSection === "project-details" &&
-    (() => {
-      const p = selectedProjectId != null ? projects.find((x) => x.id === selectedProjectId) : null;
-      if (!p?.sowEndDate) return false;
-      const todayYMD = new Date().toISOString().slice(0, 10);
-      return p.sowEndDate >= todayYMD;
-    })();
   if (activeSection === "help-links") {
-    titleText = "Useful links";
+    titleText = "Useful Links";
     subtitleText = "Quick access to help and documentation.";
   }
   const title = createElement("h1", {
@@ -1045,7 +1300,7 @@ function renderMainArea(): HTMLElement {
     text: subtitleText,
   });
 
-  if (activeSection === "portfolio-details" && selectedPortfolioId != null) {
+  if ((activeSection === "portfolio-details" && selectedPortfolioId != null) || activeSection === "overview") {
     const periodLabel =
       portfolioOverviewQuarter === "last-year"
         ? "Last Year"
@@ -1073,7 +1328,7 @@ function renderMainArea(): HTMLElement {
     calendarIcon.setAttribute("stroke-linejoin", "round");
     calendarIcon.innerHTML = '<rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><path d="M16 2v4M8 2v4M3 10h18"/>';
     periodTrigger.appendChild(calendarIcon);
-    periodTrigger.appendChild(createElement("span", { className: "text-sm font-normal", text: periodLabel }));
+    periodTrigger.appendChild(createElement("span", { className: "text-xs font-normal", text: periodLabel }));
     periodDropdown.appendChild(periodTrigger);
     const periodMenu = createElement("ul", {
       className:
@@ -1090,7 +1345,7 @@ function renderMainArea(): HTMLElement {
     ];
     periodOptions.forEach(({ value, label }) => {
       const li = createElement("li", {});
-      const btn = createElement("button", { type: "button", className: "text-sm text-slate-600", text: label }) as HTMLButtonElement;
+      const btn = createElement("button", { type: "button", className: "text-xs text-slate-600", text: label }) as HTMLButtonElement;
       btn.addEventListener("click", () => {
         portfolioOverviewQuarter = value === "this-year" ? null : value;
         render();
@@ -1110,7 +1365,119 @@ function renderMainArea(): HTMLElement {
         setTimeout(() => document.addEventListener("click", close), 0);
       }
     });
-    headerRow.appendChild(periodDropdown);
+    const filtersWrap = createElement("div", { className: "flex items-center gap-2 shrink-0" });
+    filtersWrap.appendChild(periodDropdown);
+    const pdfBtn = createElement("button", {
+      type: "button",
+      className:
+        "btn btn-ghost btn-sm gap-2 normal-case rounded-md bg-slate-100 text-slate-600 border-0 hover:bg-slate-200 min-h-9 h-9 px-3 transition-colors",
+    }) as HTMLButtonElement;
+    const pdfIcon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    pdfIcon.setAttribute("class", "w-4 h-4 shrink-0");
+    pdfIcon.setAttribute("viewBox", "0 0 24 24");
+    pdfIcon.setAttribute("fill", "none");
+    pdfIcon.setAttribute("stroke", "currentColor");
+    pdfIcon.setAttribute("stroke-width", "1.5");
+    pdfIcon.setAttribute("stroke-linecap", "round");
+    pdfIcon.setAttribute("stroke-linejoin", "round");
+    pdfIcon.innerHTML = '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/>';
+    pdfBtn.appendChild(pdfIcon);
+    pdfBtn.appendChild(createElement("span", { className: "text-xs font-normal", text: "Export PDF" }));
+    pdfBtn.addEventListener("click", () => {
+      const styleId = "print-report-style";
+      const headerId = "print-report-header";
+      if (document.getElementById(styleId)) return;
+      const periodLabel =
+        portfolioOverviewQuarter === "last-year"
+          ? "Last Year"
+          : portfolioOverviewQuarter == null
+            ? "This Year"
+            : `Q${portfolioOverviewQuarter}`;
+      const generatedDate = new Date().toLocaleDateString("en-GB", {
+        day: "numeric",
+        month: "short",
+        year: "numeric",
+      });
+      const isDashboard = activeSection === "overview";
+      const contentId = isDashboard ? "dashboard-content" : "portfolio-details-content";
+      const contentEl = document.getElementById(contentId);
+      if (!contentEl) return;
+      const reportTitle = isDashboard
+        ? "Dashboard"
+        : (() => {
+            const portfolio = portfolios.find((p) => p.id === selectedPortfolioId);
+            return portfolio ? `${portfolio.client} · ${portfolio.name}` : "Portfolio details";
+          })();
+      const printHeader = document.createElement("div");
+      printHeader.id = headerId;
+      printHeader.className = "border-b border-slate-200 pb-4 mb-4 text-left";
+      printHeader.style.display = "none";
+      printHeader.innerHTML = `
+        <h1 class="m-0 text-xl font-bold text-slate-800">${reportTitle}</h1>
+        <p class="m-0 mt-1 text-sm text-slate-500">${periodLabel} · Generated ${generatedDate}</p>
+      `;
+      contentEl.insertBefore(printHeader, contentEl.firstChild);
+      const dashboardPrintCss = isDashboard
+        ? `
+          #dashboard-content .dashboard-top-row { page-break-inside: avoid; }
+          #dashboard-content .dashboard-top-row [class*="aspect-"] { min-height: 140px; max-height: 200px; }
+          #dashboard-content .dashboard-top-row svg { width: 100% !important; height: 100% !important; }
+          #dashboard-content .dashboard-carousel { page-break-inside: avoid; }
+          #dashboard-content .dashboard-carousel .flex.overflow-x-auto { overflow: visible !important; flex-wrap: wrap !important; }
+          #dashboard-content .dashboard-table-section { page-break-inside: avoid; }
+          #dashboard-content .dashboard-table-section .overflow-x-auto { overflow: visible !important; }
+          #dashboard-content .dashboard-table-section table { font-size: 0.7rem; }
+          #dashboard-content .dashboard-pagination { display: none !important; }
+        `
+        : `
+          #portfolio-details-content .portfolio-details-charts { grid-template-columns: 1fr !important; gap: 1.5rem !important; }
+          #portfolio-details-content .portfolio-details-charts > * { page-break-inside: avoid; max-width: 100% !important; }
+          #portfolio-details-content .portfolio-details-charts [class*="aspect-"] { min-height: 180px; max-height: 220px; }
+          #portfolio-details-content .portfolio-details-charts svg { width: 100% !important; height: 100% !important; }
+          #portfolio-details-content .portfolio-details-leads,
+          #portfolio-details-content .portfolio-details-stats { page-break-inside: avoid; }
+          #portfolio-details-content .portfolio-details-treemap-team { grid-template-columns: 1fr !important; page-break-inside: avoid; }
+          #portfolio-details-content .portfolio-details-treemap-team svg { max-width: 100% !important; }
+          #portfolio-details-content .portfolio-details-table { page-break-inside: avoid; }
+          #portfolio-details-content table { font-size: 0.7rem; }
+          #portfolio-details-content .portfolio-details-table .overflow-x-auto { overflow: visible !important; }
+          #portfolio-details-content .portfolio-details-pagination { display: none !important; }
+        `;
+      const style = document.createElement("style");
+      style.id = styleId;
+      style.textContent = `
+        @page { margin: 1.5cm; size: A4; }
+        @media print {
+          body * { visibility: hidden; }
+          #${contentId},
+          #${contentId} * { visibility: visible; }
+          #${contentId} {
+            position: absolute;
+            left: 0;
+            top: 0;
+            width: 100%;
+            max-width: none;
+            padding: 0 1rem;
+            box-sizing: border-box;
+            font-size: 11pt;
+            background: white;
+          }
+          #${contentId} #${headerId} { display: block !important; }
+          ${dashboardPrintCss}
+        }
+      `;
+      document.head.appendChild(style);
+      window.print();
+      const cleanup = () => {
+        document.getElementById(styleId)?.remove();
+        document.getElementById(headerId)?.remove();
+        window.removeEventListener("afterprint", cleanup);
+      };
+      window.addEventListener("afterprint", cleanup);
+      setTimeout(cleanup, 2000);
+    });
+    filtersWrap.appendChild(pdfBtn);
+    headerRow.appendChild(filtersWrap);
     header.appendChild(headerRow);
   } else if (activeSection === "project-details") {
     const headerRow = createElement("div", { className: "flex justify-between items-center gap-4 w-full" });
@@ -1118,19 +1485,49 @@ function renderMainArea(): HTMLElement {
     titleBlock.appendChild(title);
     if (subtitleText) titleBlock.appendChild(subtitle);
     headerRow.appendChild(titleBlock);
-    const statusBadgeWrap = createElement("span", {
+    const projectForHeader =
+      selectedProjectId != null ? projects.find((x) => x.id === selectedProjectId) : null;
+    const hasRed =
+      projectForHeader?.scopeTimeline === "Red" ||
+      projectForHeader?.risks === "Red" ||
+      projectForHeader?.capacityVsPlan === "Red";
+    const hasAmber =
+      projectForHeader?.scopeTimeline === "Amber" ||
+      projectForHeader?.risks === "Amber" ||
+      projectForHeader?.capacityVsPlan === "Amber";
+    const allGreen =
+      projectForHeader?.scopeTimeline === "Green" &&
+      projectForHeader?.risks === "Green" &&
+      projectForHeader?.capacityVsPlan === "Green";
+    let overallStatusValue: "Green" | "Amber" | "Red" | "" = "";
+    if (hasRed) overallStatusValue = "Red";
+    else if (hasAmber) overallStatusValue = "Amber";
+    else if (allGreen) overallStatusValue = "Green";
+    const overallStatusBadge = createElement("span", {
       className:
         "inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-semibold shrink-0 " +
-        (projectDetailsSowActive
+        (overallStatusValue === "Green"
           ? "border-emerald-200 bg-emerald-50 text-emerald-700"
-          : "border-slate-200 bg-slate-100 text-slate-600"),
+          : overallStatusValue === "Amber"
+            ? "border-amber-200 bg-amber-50 text-amber-700"
+            : overallStatusValue === "Red"
+              ? "border-red-200 bg-red-50 text-red-700"
+              : "border-slate-200 bg-slate-100 text-slate-600"),
     });
-    const statusDot = createElement("span", {
-      className: "shrink-0 w-2 h-2 rounded-full " + (projectDetailsSowActive ? "bg-emerald-500" : "bg-slate-400"),
+    const overallStatusDot = createElement("span", {
+      className:
+        "shrink-0 w-2 h-2 rounded-full " +
+        (overallStatusValue === "Green"
+          ? "bg-emerald-500"
+          : overallStatusValue === "Amber"
+            ? "bg-amber-500"
+            : overallStatusValue === "Red"
+              ? "bg-red-500"
+              : "bg-slate-400"),
     });
-    statusBadgeWrap.appendChild(statusDot);
-    statusBadgeWrap.appendChild(document.createTextNode(projectDetailsSowActive ? "Active" : "Inactive"));
-    headerRow.appendChild(statusBadgeWrap);
+    overallStatusBadge.appendChild(overallStatusDot);
+    overallStatusBadge.appendChild(document.createTextNode(overallStatusValue || "—"));
+    headerRow.appendChild(overallStatusBadge);
     header.appendChild(headerRow);
   } else {
     header.appendChild(title);
@@ -1140,18 +1537,9 @@ function renderMainArea(): HTMLElement {
   main.appendChild(header);
 
   if (activeSection === "overview") {
-    const placeholder = createElement("div", {
-      className: "flex flex-col gap-4 min-h-[220px] items-center justify-center",
-    });
-    const proseWrapper = createElement("div", { className: PROSE_CONTENT + " text-center" });
-    proseWrapper.appendChild(
-      createElement("p", {
-        className: "text-slate-500",
-        text: "Here we'll show a summary of your portfolios, projects, and key risks.",
-      }),
-    );
-    placeholder.appendChild(proseWrapper);
-    main.appendChild(placeholder);
+    const panel = createElement("div", { className: "flex flex-col gap-4 max-w-full" });
+    panel.appendChild(renderDashboardPortfolios());
+    main.appendChild(panel);
     wrapper.appendChild(main);
     return wrapper;
   }
@@ -1204,8 +1592,827 @@ function renderMainArea(): HTMLElement {
   return wrapper;
 }
 
+function renderDashboardPortfolios(): HTMLElement {
+  const wrap = createElement("div", { className: "flex flex-col gap-4" });
+  wrap.id = "dashboard-content";
+
+  const currentYear = new Date().getFullYear();
+  const q = portfolioOverviewQuarter;
+  const dataYear = q === "last-year" ? currentYear - 1 : currentYear;
+  const quarterMonths =
+    q === "last-year" || q == null
+      ? [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+      : q === 1
+        ? [1, 2, 3]
+        : q === 2
+          ? [4, 5, 6]
+          : q === 3
+            ? [7, 8, 9]
+            : [10, 11, 12];
+  const forecastMonths: string[] = quarterMonths.map((m) => `${dataYear}-${String(m).padStart(2, "0")}`);
+
+  function getWorkingHoursForMonth(monthStr: string): number {
+    const [y, m] = monthStr.split("-").map(Number);
+    const month = m - 1;
+    const last = new Date(y, month + 1, 0);
+    let count = 0;
+    for (let d = 1; d <= last.getDate(); d++) {
+      const date = new Date(y, month, d);
+      if (date.getDay() >= 1 && date.getDay() <= 5) count++;
+    }
+    if (m === 1) {
+      const jan1 = new Date(y, 0, 1).getDay();
+      if (jan1 >= 1 && jan1 <= 5) count--;
+    }
+    if (m === 12) {
+      const dec25 = new Date(y, 11, 25).getDay();
+      if (dec25 >= 1 && dec25 <= 5) count--;
+    }
+    return 8 * Math.max(0, count);
+  }
+
+  function isMonthInAssignment(member: ProjectTeamMember, monthStr: string): boolean {
+    const start = member.assignmentStartDate?.slice(0, 7) ?? null;
+    const end = member.assignmentEndDate?.slice(0, 7) ?? null;
+    if (!start && !end) return true;
+    if (start && monthStr < start) return false;
+    if (end && monthStr > end) return false;
+    return true;
+  }
+
+  function getCalculatedRevAndCost(member: ProjectTeamMember, monthStr: string): { rev: number; cost: number } {
+    if (!isMonthInAssignment(member, monthStr)) return { rev: 0, cost: 0 };
+    const hoursInMonth = getWorkingHoursForMonth(monthStr);
+    const sowPct = member.sowAllocationPct / 100;
+    const teamPct = member.teamAllocationPct / 100;
+    const rev = hoursInMonth * sowPct * member.rate;
+    const cost = hoursInMonth * teamPct * member.cost;
+    return { rev, cost };
+  }
+
+  const members = projectTeamMembers;
+  const prevYear = currentYear - 1;
+  const prevQ = portfolioOverviewQuarter;
+  const prevPeriodMonths: string[] =
+    prevQ === "last-year"
+      ? Array.from({ length: 12 }, (_, i) => `${currentYear - 2}-${String(i + 1).padStart(2, "0")}`)
+      : prevQ == null
+        ? Array.from({ length: 12 }, (_, i) => `${prevYear}-${String(i + 1).padStart(2, "0")}`)
+        : prevQ === 1
+          ? [10, 11, 12].map((m) => `${prevYear}-${String(m).padStart(2, "0")}`)
+          : prevQ === 2
+            ? [1, 2, 3].map((m) => `${currentYear}-${String(m).padStart(2, "0")}`)
+            : prevQ === 3
+              ? [4, 5, 6].map((m) => `${currentYear}-${String(m).padStart(2, "0")}`)
+              : [7, 8, 9].map((m) => `${currentYear}-${String(m).padStart(2, "0")}`);
+  const prevPeriodLabel =
+    prevQ === "last-year"
+      ? "year before"
+      : prevQ == null
+        ? "previous year"
+        : prevQ === 1
+          ? "Q4 last year"
+          : prevQ === 2
+            ? "Q1"
+            : prevQ === 3
+              ? "Q2"
+              : "Q3";
+
+  function sumForMonths(monthList: string[], memberList: ProjectTeamMember[]): { rev: number; cost: number } {
+    let rev = 0;
+    let cost = 0;
+    memberList.forEach((m) => {
+      monthList.forEach((monthStr) => {
+        const rc = getCalculatedRevAndCost(m, monthStr);
+        rev += rc.rev;
+        cost += rc.cost;
+      });
+    });
+    return { rev, cost };
+  }
+
+  const { rev: totalRevenue, cost: totalCost } = sumForMonths(forecastMonths, members);
+  const { rev: totalRevenuePrev, cost: totalCostPrev } = sumForMonths(prevPeriodMonths, members);
+
+  const revenueByMonth = forecastMonths.map((monthStr) => {
+    let rev = 0;
+    members.forEach((m) => {
+      rev += getCalculatedRevAndCost(m, monthStr).rev;
+    });
+    return rev;
+  });
+
+  const costByMonth = forecastMonths.map((monthStr) => {
+    let cost = 0;
+    members.forEach((m) => {
+      cost += getCalculatedRevAndCost(m, monthStr).cost;
+    });
+    return cost;
+  });
+
+  const portfolioRows = portfolios.map((portfolio) => {
+    const related = projects.filter((p) => p.portfolioId === portfolio.id);
+    const portfolioMembers = projectTeamMembers.filter((m) => related.some((p) => p.id === m.projectId));
+    const { rev: revenue, cost } = sumForMonths(forecastMonths, portfolioMembers);
+    const marginPct = revenue > 0 ? ((revenue - cost) / revenue) * 100 : 0;
+    const roiPct = cost > 0 ? ((revenue - cost) / cost) * 100 : 0;
+    return {
+      portfolio,
+      client: portfolio.client,
+      revenue,
+      cost,
+      marginPct,
+      roiPct,
+      projectsCount: related.length,
+    };
+  });
+
+  const topPortfolioByRevenue =
+    portfolioRows.length > 0 ? portfolioRows.reduce((a, b) => (a.revenue >= b.revenue ? a : b)) : null;
+  const topPortfolioName = topPortfolioByRevenue?.portfolio.name ?? "—";
+
+  const projectRevenues = projects.map((project) => {
+    const projectMembers = projectTeamMembers.filter((m) => m.projectId === project.id);
+    const { rev: revenue } = sumForMonths(forecastMonths, projectMembers);
+    return { project, revenue };
+  });
+  const TOP_PROJECTS_COUNT = 5;
+  const topProjectsByRevenue = [...projectRevenues]
+    .sort((a, b) => b.revenue - a.revenue)
+    .slice(0, TOP_PROJECTS_COUNT)
+    .map(({ project, revenue }) => ({
+      project,
+      revenue,
+      sharePct: totalRevenue > 0 ? (revenue / totalRevenue) * 100 : 0,
+    }));
+
+  const operativeMargin =
+    totalRevenue > 0 ? (((totalRevenue - totalCost) / totalRevenue) * 100).toFixed(2) + "%" : "—";
+  const roi = totalCost > 0 ? (((totalRevenue - totalCost) / totalCost) * 100).toFixed(2) + "%" : "—";
+
+  const marginPrev =
+    totalRevenuePrev > 0
+      ? ((totalRevenuePrev - totalCostPrev) / totalRevenuePrev) * 100
+      : null;
+  const roiPrev =
+    totalCostPrev > 0 ? (totalRevenuePrev - totalCostPrev) / totalCostPrev * 100 : null;
+  const marginCur = totalRevenue > 0 ? (totalRevenue - totalCost) / totalRevenue * 100 : null;
+  const roiCur = totalCost > 0 ? (totalRevenue - totalCost) / totalCost * 100 : null;
+
+  function pctChange(current: number, previous: number): string | null {
+    if (previous === 0) return null;
+    const pct = ((current - previous) / previous) * 100;
+    return (pct >= 0 ? "↑ " : "↓ ") + pct.toFixed(1) + "%";
+  }
+
+  const revenueChange = pctChange(totalRevenue, totalRevenuePrev);
+  const costChange = pctChange(totalCost, totalCostPrev);
+  const marginChange =
+    marginCur != null && marginPrev != null ? pctChange(marginCur, marginPrev) : null;
+  const roiChange = roiCur != null && roiPrev != null ? pctChange(roiCur, roiPrev) : null;
+
+  const svgNS = "http://www.w3.org/2000/svg";
+  const iconClass = "w-5 h-5";
+  const iconStroke = 'stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"';
+  function iconRevenue(): SVGElement {
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("class", iconClass);
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.innerHTML = `<path ${iconStroke} d="M12 2v20M17 5H9.5a3.5 3.5 0 000 7h5a3.5 3.5 0 010 7H6"/>`;
+    return svg;
+  }
+  function iconTrophy(): SVGElement {
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("class", iconClass);
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.innerHTML = `<path ${iconStroke} d="M6 9H4.5a2.5 2.5 0 010-5H6M18 9h1.5a2.5 2.5 0 000-5H18M4 22h16M12 15v3M7 15h10l-1 7H8l-1-7zM12 15V9a3 3 0 00-6 0v6"/>`;
+    return svg;
+  }
+  function iconCost(): SVGElement {
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("class", iconClass);
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.innerHTML = `<path ${iconStroke} d="M21 4H3v16h18V4zM3 10h18M7 15h2"/>`;
+    return svg;
+  }
+  function iconPercent(): SVGElement {
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("class", iconClass);
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.innerHTML = `<path ${iconStroke} d="M8 7h8M8 17h8M7 17l5-10M17 7l-5 10"/>`;
+    return svg;
+  }
+  function iconChart(): SVGElement {
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("class", iconClass);
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.innerHTML = `<path ${iconStroke} d="M3 3v18h18M7 16v-4M12 16v-8M17 16V7"/>`;
+    return svg;
+  }
+
+  type StatColor = "text-indigo-600" | "text-secondary" | "text-success" | "text-warning" | "text-error" | "text-info";
+  type StatItem = {
+    title: string;
+    value: string;
+    change: string | null;
+    vsLabel: string;
+    icon: () => SVGElement;
+    color: StatColor;
+    invertChangeColor?: boolean;
+  };
+  const allStatItems: StatItem[] = [
+    { title: "Portfolio count", value: String(portfolios.length), change: null, vsLabel: `vs. ${prevPeriodLabel}`, icon: iconTrophy, color: "text-indigo-600" },
+    { title: "Total Revenue", value: formatCurrency(totalRevenue), change: revenueChange, vsLabel: `vs. ${formatCurrency(totalRevenuePrev)} ${prevPeriodLabel}`, icon: iconRevenue, color: "text-success" },
+    { title: "Top portfolio by revenue", value: topPortfolioName, change: null, vsLabel: `Year ${dataYear}`, icon: iconTrophy, color: "text-secondary" },
+    { title: "Total Costs", value: formatCurrency(totalCost), change: costChange, vsLabel: `vs. ${formatCurrency(totalCostPrev)} ${prevPeriodLabel}`, icon: iconCost, color: "text-error", invertChangeColor: true },
+    { title: "Operative margin", value: operativeMargin, change: marginChange, vsLabel: `vs. ${prevPeriodLabel}`, icon: iconPercent, color: "text-info" },
+    { title: "ROI", value: roi, change: roiChange, vsLabel: `vs. ${prevPeriodLabel}`, icon: iconChart, color: "text-indigo-600" },
+  ];
+  const statItemsAll = [
+    allStatItems[1],
+    allStatItems[3],
+    allStatItems[4],
+    allStatItems[5],
+  ];
+
+  function renderOneStat(item: StatItem, compact: boolean): HTMLElement {
+    const stat = createElement("div", {
+      className: compact
+        ? "relative p-3 min-w-0 min-h-0 flex-1 flex flex-col w-full"
+        : "stat rounded-none bg-white border border-slate-200/80 p-4 min-w-0",
+    });
+    const iconWrap = createElement("div", {
+      className:
+        "absolute top-3 right-3 z-10 w-7 h-7 rounded-md bg-slate-100 flex items-center justify-center text-slate-600 [&_svg]:w-4 [&_svg]:h-4",
+    });
+    iconWrap.appendChild(item.icon());
+    stat.appendChild(iconWrap);
+    const left = createElement("div", { className: "flex flex-col items-start min-w-0 flex-1 overflow-hidden pr-9" });
+    left.appendChild(createElement("div", { className: "text-[0.65rem] font-medium text-slate-600 truncate w-full", text: item.title }));
+    const valueRow = createElement("div", { className: "flex items-baseline gap-1.5 flex-nowrap min-w-0 mt-0.5" });
+    valueRow.appendChild(createElement("span", { className: "text-sm font-bold text-slate-800 truncate min-w-0", text: item.value }));
+    if (item.change !== null) {
+      const isIncrease = item.change.startsWith("↑");
+      const isGood = item.invertChangeColor ? !isIncrease : isIncrease;
+      const badge = createElement("span", {
+        className: `shrink-0 inline-flex items-center rounded-full px-1.5 py-0.5 text-[0.65rem] font-medium ${isGood ? "bg-green-100 text-green-800" : "bg-red-100 text-red-800"}`,
+        text: item.change,
+      });
+      valueRow.appendChild(badge);
+    }
+    left.appendChild(valueRow);
+    if (item.vsLabel) {
+      left.appendChild(createElement("div", { className: "text-[0.65rem] text-slate-400 mt-0.5", text: item.vsLabel }));
+    }
+    stat.appendChild(left);
+    return stat;
+  }
+
+  // Stats stacked in a column (left side) — same height as chart and top projects
+  const statsColumn = createElement("div", {
+    className: "flex flex-col gap-2 min-w-0 h-full",
+  });
+  statItemsAll.forEach((item) => {
+    const cell = createElement("div", {
+      className: "rounded-none bg-white border border-slate-200/80 min-w-0 min-h-0 flex-1 flex overflow-hidden",
+    });
+    cell.appendChild(renderOneStat(item, true));
+    statsColumn.appendChild(cell);
+  });
+
+  const topRow = createElement("div", {
+    className: "dashboard-top-row grid grid-cols-1 lg:grid-cols-[minmax(200px,240px)_1fr_280px] gap-2 w-full items-stretch",
+  });
+  topRow.appendChild(statsColumn);
+
+  const monthLabels = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const chartCard = createElement("div", {
+    className: "rounded-none bg-white border border-slate-200/80 p-4 min-w-0 flex flex-col h-full",
+  });
+  const chartTitle = createElement("h3", {
+    className: "text-sm font-semibold text-slate-800 tracking-tight border-b border-slate-100 pb-1.5 mb-2",
+    text: "Monthly Revenue vs Cost",
+  });
+  chartCard.appendChild(chartTitle);
+  const chartLegend = createElement("div", {
+    className: "flex items-center justify-center gap-4 pt-1.5 pb-0.5",
+  });
+  const legendRevenue = createElement("div", { className: "flex items-center gap-1.5" });
+  const legendRevenueSwatch = createElement("div", {
+    className: "w-2.5 h-2.5 rounded-sm bg-indigo-600 shrink-0",
+  });
+  legendRevenue.appendChild(legendRevenueSwatch);
+  legendRevenue.appendChild(createElement("span", { className: "text-[0.7rem] text-slate-600", text: "Revenue" }));
+  chartLegend.appendChild(legendRevenue);
+  const legendCost = createElement("div", { className: "flex items-center gap-1.5" });
+  const legendCostSwatch = createElement("div", {
+    className: "w-2.5 h-2.5 rounded-sm bg-orange-400 shrink-0",
+  });
+  legendCost.appendChild(legendCostSwatch);
+  legendCost.appendChild(createElement("span", { className: "text-[0.7rem] text-slate-600", text: "Cost" }));
+  chartLegend.appendChild(legendCost);
+  const yMax = Math.max(1, ...revenueByMonth, ...costByMonth);
+  const chartWidth = 480;
+  const chartHeight = 150;
+  const padLeft = 48;
+  const padRight = 12;
+  const padTop = 6;
+  const padBottom = 20;
+  const innerW = chartWidth - padLeft - padRight;
+  const innerH = chartHeight - padTop - padBottom;
+  const barGap = 10;
+  const nMonths = forecastMonths.length;
+  const barGroupWidth = (innerW - barGap * (nMonths - 1)) / Math.max(1, nMonths);
+  const singleBarWidth = Math.max(4, (barGroupWidth - 4) / 2);
+
+  const chartWrap = createElement("div", {
+    className: "relative w-full flex-1 min-h-0 flex flex-col mt-3",
+  });
+  const chartSvgWrap = createElement("div", {
+    className: "relative w-full overflow-hidden aspect-[480/150] min-h-0",
+  });
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("class", "w-full h-full");
+  svg.setAttribute("viewBox", `0 0 ${chartWidth} ${chartHeight}`);
+  svg.setAttribute("preserveAspectRatio", "xMinYMid meet");
+
+  const yTicks = 4;
+  for (let i = 0; i <= yTicks; i++) {
+    const val = (yMax / yTicks) * i;
+    const y = padTop + innerH - (innerH * val) / yMax;
+    const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+    line.setAttribute("x1", String(padLeft));
+    line.setAttribute("x2", String(chartWidth - padRight));
+    line.setAttribute("y1", String(y));
+    line.setAttribute("y2", String(y));
+    line.setAttribute("stroke", "#e2e8f0");
+    line.setAttribute("stroke-dasharray", "4 2");
+    line.setAttribute("stroke-width", "0.5");
+    svg.appendChild(line);
+    const label = document.createElementNS("http://www.w3.org/2000/svg", "text");
+    label.setAttribute("x", String(padLeft - 6));
+    label.setAttribute("y", String(y + 3));
+    label.setAttribute("text-anchor", "end");
+    label.setAttribute("class", "text-[0.4rem] fill-slate-500");
+    label.textContent = val >= 1000 ? `$${(val / 1000).toFixed(0)}K` : "$0";
+    svg.appendChild(label);
+  }
+
+  const tooltip = createElement("div", {
+    className:
+      "absolute z-10 py-3 px-4 rounded-lg bg-white border border-slate-200 pointer-events-none hidden text-left min-w-[140px] max-w-[220px]",
+  });
+  const tooltipLabel = createElement("div", { className: "text-xs text-slate-500 font-normal mb-1" });
+  tooltipLabel.textContent = "Revenue & Cost";
+  const tooltipAmount = createElement("div", { className: "text-lg font-bold text-slate-800" });
+  const tooltipBreakdown = createElement("div", {
+    className: "mt-2 pt-2 border-t border-slate-200 space-y-0.5 text-[0.7rem] text-slate-600",
+  });
+  tooltip.appendChild(tooltipLabel);
+  tooltip.appendChild(tooltipAmount);
+  tooltip.appendChild(tooltipBreakdown);
+  revenueByMonth.forEach((revVal, i) => {
+    const costVal = costByMonth[i] ?? 0;
+    const groupX = padLeft + i * (barGroupWidth + barGap);
+    const baseY = padTop + innerH;
+    const revBarH = yMax > 0 ? (innerH * revVal) / yMax : 0;
+    const costBarH = yMax > 0 ? (innerH * costVal) / yMax : 0;
+    const revBarY = baseY - revBarH;
+    const costBarY = baseY - costBarH;
+
+    const revRect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+    revRect.setAttribute("x", String(groupX));
+    revRect.setAttribute("y", String(revBarY));
+    revRect.setAttribute("width", String(singleBarWidth));
+    revRect.setAttribute("height", String(revBarH));
+    revRect.setAttribute("rx", "3");
+    revRect.setAttribute("fill", "#4f46e5");
+    svg.appendChild(revRect);
+
+    const costRect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+    costRect.setAttribute("x", String(groupX + singleBarWidth + 4));
+    costRect.setAttribute("y", String(costBarY));
+    costRect.setAttribute("width", String(singleBarWidth));
+    costRect.setAttribute("height", String(costBarH));
+    costRect.setAttribute("rx", "3");
+    costRect.setAttribute("fill", "#fb923c");
+    svg.appendChild(costRect);
+
+    const monthIdx = Number(forecastMonths[i].split("-")[1]) - 1;
+    const label = document.createElementNS("http://www.w3.org/2000/svg", "text");
+    label.setAttribute("x", String(groupX + barGroupWidth / 2));
+    label.setAttribute("y", String(chartHeight - 10));
+    label.setAttribute("text-anchor", "middle");
+    label.setAttribute("class", "text-[0.4rem] fill-slate-500");
+    label.textContent = monthLabels[monthIdx];
+    svg.appendChild(label);
+
+    const hoverRect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+    hoverRect.setAttribute("x", String(groupX));
+    hoverRect.setAttribute("y", String(padTop));
+    hoverRect.setAttribute("width", String(barGroupWidth));
+    hoverRect.setAttribute("height", String(innerH));
+    hoverRect.setAttribute("fill", "transparent");
+    hoverRect.setAttribute("class", "cursor-pointer");
+    hoverRect.addEventListener("mouseenter", () => {
+      tooltip.classList.remove("hidden");
+      tooltipAmount.textContent = formatCurrency(revVal);
+      tooltipBreakdown.innerHTML = "";
+      const line1 = createElement("div", { className: "flex items-center gap-1.5" });
+      line1.innerHTML =
+        '<span class="w-2 h-2 rounded-full bg-indigo-500 inline-block"></span><span>Revenue: ' +
+        formatCurrency(revVal) +
+        "</span>";
+      const line2 = createElement("div", { className: "flex items-center gap-1.5" });
+      line2.innerHTML =
+        '<span class="w-2 h-2 rounded-full bg-orange-400 inline-block"></span><span>Cost: ' +
+        formatCurrency(costVal) +
+        "</span>";
+      tooltipBreakdown.appendChild(line1);
+      tooltipBreakdown.appendChild(line2);
+      const tooltipX = ((groupX + barGroupWidth / 2) / chartWidth) * 100;
+      tooltip.style.left = `${tooltipX}%`;
+      tooltip.style.bottom = "18px";
+    });
+    hoverRect.addEventListener("mouseleave", () => tooltip.classList.add("hidden"));
+    svg.appendChild(hoverRect);
+  });
+
+  chartSvgWrap.appendChild(svg);
+  chartSvgWrap.appendChild(tooltip);
+  chartWrap.appendChild(chartSvgWrap);
+  chartWrap.appendChild(chartLegend);
+  chartCard.appendChild(chartWrap);
+
+  const chartColumn = createElement("div", { className: "min-w-0" });
+  chartColumn.appendChild(chartCard);
+  topRow.appendChild(chartColumn);
+
+  const topProjectsCard = createElement("div", {
+    className: "rounded-2xl border border-slate-200 bg-white p-4 min-w-0 flex flex-col",
+  });
+  const topProjectsTitle = createElement("h3", {
+    className: "text-sm font-semibold text-slate-800 border-b border-slate-100 pb-1.5 mb-2",
+    text: "Top projects by revenue",
+  });
+  topProjectsCard.appendChild(topProjectsTitle);
+  const topProjectsList = createElement("div", { className: "flex flex-col gap-2 flex-1 min-h-0" });
+  topProjectsByRevenue.forEach(({ project, revenue, sharePct }) => {
+    const portfolio = portfolios.find((p) => p.id === project.portfolioId);
+    const portfolioName = portfolio?.name ?? "—";
+    const row = createElement("div", { className: "flex flex-col gap-0.5 min-w-0" });
+    const labelRow = createElement("div", { className: "flex items-center justify-between gap-2" });
+    const nameEl = createElement("span", {
+      className: "text-[0.7rem] font-medium text-slate-700 truncate",
+      text: `${project.name} - ${portfolioName}`,
+    });
+    const pctEl = createElement("span", {
+      className: "text-[0.7rem] text-slate-500 shrink-0",
+      text: sharePct.toFixed(0) + "%",
+    });
+    labelRow.appendChild(nameEl);
+    labelRow.appendChild(pctEl);
+    row.appendChild(labelRow);
+    const track = createElement("div", {
+      className: "h-1.5 w-full rounded-full bg-slate-100 overflow-hidden",
+    });
+    const bar = createElement("div", {
+      className: "h-full rounded-full bg-indigo-500",
+    });
+    bar.style.width = `${Math.min(100, sharePct)}%`;
+    track.appendChild(bar);
+    row.appendChild(track);
+    topProjectsList.appendChild(row);
+  });
+  if (topProjectsByRevenue.length === 0) {
+    const empty = createElement("p", {
+      className: "text-[0.7rem] text-slate-500",
+      text: "No project revenue in this period.",
+    });
+    topProjectsList.appendChild(empty);
+  }
+  topProjectsCard.appendChild(topProjectsList);
+
+  const topProjectsFooter = createElement("div", {
+    className: "mt-auto pt-2 border-t border-slate-100 flex items-center justify-center gap-1.5",
+  });
+  if (topProjectsByRevenue.length > 0 && totalRevenue > 0) {
+    const topSum = topProjectsByRevenue.reduce((s, x) => s + x.revenue, 0);
+    const topPct = (topSum / totalRevenue) * 100;
+    const footerIcon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    footerIcon.setAttribute("class", "w-3.5 h-3.5 text-slate-400 shrink-0");
+    footerIcon.setAttribute("fill", "none");
+    footerIcon.setAttribute("viewBox", "0 0 24 24");
+    footerIcon.setAttribute("stroke", "currentColor");
+    footerIcon.setAttribute("stroke-width", "1.5");
+    footerIcon.innerHTML = '<path stroke-linecap="round" stroke-linejoin="round" d="M3 13.125C3 12.504 3.504 12 4.125 12h2.25c.621 0 1.125.504 1.125 1.125v6.75C7.5 20.496 6.996 21 6.375 21h-2.25A1.125 1.125 0 013 19.875v-6.75zM9.75 8.625c0-.621.504-1.125 1.125-1.125h2.25c.621 0 1.125.504 1.125 1.125v11.25c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 01-1.125-1.125V8.625zM16.5 4.125c0-.621.504-1.125 1.125-1.125h2.25C20.496 3 21 3.504 21 4.125v15.75c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 01-1.125-1.125V4.125z"/>';
+    topProjectsFooter.appendChild(footerIcon);
+    topProjectsFooter.appendChild(
+      createElement("span", {
+        className: "text-[0.65rem] text-slate-500",
+        text: `Top ${topProjectsByRevenue.length} represent ${topPct.toFixed(0)}% of total revenue`,
+      })
+    );
+  } else {
+    topProjectsFooter.appendChild(
+      createElement("span", {
+        className: "text-[0.65rem] text-slate-400",
+        text: "Based on selected period",
+      })
+    );
+  }
+  topProjectsCard.appendChild(topProjectsFooter);
+  topRow.appendChild(topProjectsCard);
+
+  // ---- Projects carousel (below title, above the three blocks)
+  function getProjectOverallStatus(p: Project): "Green" | "Amber" | "Red" | null {
+    const hasRed = p.scopeTimeline === "Red" || p.risks === "Red" || p.capacityVsPlan === "Red";
+    const hasAmber = p.scopeTimeline === "Amber" || p.risks === "Amber" || p.capacityVsPlan === "Amber";
+    const allGreen = p.scopeTimeline === "Green" && p.risks === "Green" && p.capacityVsPlan === "Green";
+    if (hasRed) return "Red";
+    if (hasAmber) return "Amber";
+    if (allGreen) return "Green";
+    return null;
+  }
+  function formatSOWDate(ymd: string | null): string {
+    if (!ymd) return "—";
+    const d = new Date(ymd);
+    if (Number.isNaN(d.getTime())) return "—";
+    return d.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
+  }
+  const carouselItems = projects.map((project) => {
+    const portfolio = portfolios.find((po) => po.id === project.portfolioId);
+    const deliveryLead = projectStakeholders.find(
+      (s) => s.projectId === project.id && s.roleKey === "delivery_lead"
+    )?.name ?? "—";
+    const clientManager = projectStakeholders.find(
+      (s) => s.projectId === project.id && s.roleKey === "client_manager"
+    )?.name ?? "—";
+    const overallStatus = getProjectOverallStatus(project);
+    return {
+      project,
+      portfolioName: portfolio?.name ?? "—",
+      overallStatus,
+      sowEndDate: formatSOWDate(project.sowEndDate),
+      deliveryLead,
+      clientManager,
+    };
+  });
+
+  const carouselSection = createElement("div", { className: "dashboard-carousel flex flex-col gap-3 w-full" });
+
+  const carouselScrollWrap = createElement("div", {
+    className: "relative w-full",
+  });
+  const carouselTrack = createElement("div", {
+    className:
+      "flex gap-3 overflow-x-auto pb-2 scroll-smooth snap-x snap-mandatory [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
+  });
+
+  carouselItems.forEach((item) => {
+    const card = createElement("div", {
+      className:
+        "snap-center shrink-0 w-[260px] rounded-lg border border-slate-200 bg-white overflow-hidden cursor-pointer " +
+        "hover:bg-slate-50 transition-colors border-l-4 " +
+        (item.overallStatus === "Green"
+          ? "border-l-emerald-500"
+          : item.overallStatus === "Amber"
+            ? "border-l-amber-500"
+            : item.overallStatus === "Red"
+              ? "border-l-red-500"
+              : "border-l-slate-400"),
+    });
+    const cardInner = createElement("div", { className: "p-3 flex flex-col gap-2" });
+    const nameRow = createElement("div", { className: "flex items-start justify-between gap-2 min-w-0" });
+    const nameEl = createElement("div", {
+      className: "text-xs font-semibold text-slate-800 truncate min-w-0",
+      text: item.project.name,
+    });
+    nameRow.appendChild(nameEl);
+    const statusBadge = createElement("span", {
+      className:
+        "shrink-0 inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[0.65rem] font-semibold " +
+        (item.overallStatus === "Green"
+          ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+          : item.overallStatus === "Amber"
+            ? "border-amber-200 bg-amber-50 text-amber-700"
+            : item.overallStatus === "Red"
+              ? "border-red-200 bg-red-50 text-red-700"
+              : "border-slate-200 bg-slate-100 text-slate-600"),
+    });
+    const statusDot = createElement("span", {
+      className:
+        "w-1 h-1 rounded-full " +
+        (item.overallStatus === "Green" ? "bg-emerald-500" : item.overallStatus === "Amber" ? "bg-amber-500" : item.overallStatus === "Red" ? "bg-red-500" : "bg-slate-400"),
+    });
+    statusBadge.appendChild(statusDot);
+    statusBadge.appendChild(document.createTextNode(item.overallStatus ?? "—"));
+    nameRow.appendChild(statusBadge);
+    cardInner.appendChild(nameRow);
+
+    const metaRow = (label: string, value: string) => {
+      const row = createElement("div", { className: "flex items-center gap-1.5 text-[0.7rem]" });
+      row.appendChild(createElement("span", { className: "text-slate-400 shrink-0", text: label + ":" }));
+      row.appendChild(createElement("span", { className: "text-slate-700 truncate", text: value }));
+      return row;
+    };
+    cardInner.appendChild(metaRow("SOW End", item.sowEndDate));
+    cardInner.appendChild(metaRow("Delivery Lead", item.deliveryLead));
+    cardInner.appendChild(metaRow("Client Manager", item.clientManager));
+
+    card.appendChild(cardInner);
+    card.addEventListener("click", () => {
+      selectedPortfolioId = item.project.portfolioId;
+      selectedProjectId = item.project.id;
+      activeSection = "project-details";
+      render();
+    });
+    carouselTrack.appendChild(card);
+  });
+
+  const carouselPrev = createElement("button", {
+    type: "button",
+    className:
+      "btn btn-sm btn-circle btn-ghost absolute left-0 top-1/2 -translate-y-1/2 z-10 " +
+      "bg-white/90 border border-slate-200 shadow-sm hover:bg-slate-50 text-slate-600",
+  });
+  const carouselNext = createElement("button", {
+    type: "button",
+    className:
+      "btn btn-sm btn-circle btn-ghost absolute right-0 top-1/2 -translate-y-1/2 z-10 " +
+      "bg-white/90 border border-slate-200 shadow-sm hover:bg-slate-50 text-slate-600",
+  });
+  const chevron = (right: boolean) => {
+    const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    s.setAttribute("class", "w-4 h-4");
+    s.setAttribute("fill", "none");
+    s.setAttribute("viewBox", "0 0 24 24");
+    s.setAttribute("stroke", "currentColor");
+    s.setAttribute("stroke-width", "2");
+    s.innerHTML = right
+      ? '<path stroke-linecap="round" stroke-linejoin="round" d="M8.25 4.5l7.5 7.5-7.5 7.5"/>'
+      : '<path stroke-linecap="round" stroke-linejoin="round" d="M15.75 19.5L8.25 12l7.5-7.5"/>';
+    return s;
+  };
+  carouselPrev.appendChild(chevron(false));
+  carouselNext.appendChild(chevron(true));
+  carouselPrev.addEventListener("click", () => {
+    carouselTrack.scrollBy({ left: -280, behavior: "smooth" });
+  });
+  carouselNext.addEventListener("click", () => {
+    carouselTrack.scrollBy({ left: 280, behavior: "smooth" });
+  });
+
+  carouselScrollWrap.appendChild(carouselTrack);
+  carouselScrollWrap.appendChild(carouselPrev);
+  carouselScrollWrap.appendChild(carouselNext);
+  carouselSection.appendChild(carouselScrollWrap);
+
+  wrap.appendChild(carouselSection);
+  const carouselDivider = createElement("div", {
+    className: "h-px w-full bg-gradient-to-r from-transparent via-slate-200 to-transparent",
+  });
+  wrap.appendChild(carouselDivider);
+  wrap.appendChild(topRow);
+
+  const sortKey = dashboardPortfoliosSortKey;
+  const sortDir = dashboardPortfoliosSortDir;
+  const sortedRows = [...portfolioRows].sort((a, b) => {
+    let cmp = 0;
+    if (sortKey === "name") cmp = a.portfolio.name.localeCompare(b.portfolio.name);
+    else if (sortKey === "client") cmp = a.client.localeCompare(b.client);
+    else if (sortKey === "revenue") cmp = a.revenue - b.revenue;
+    else if (sortKey === "cost") cmp = a.cost - b.cost;
+    else if (sortKey === "margin") cmp = a.marginPct - b.marginPct;
+    else if (sortKey === "roi") cmp = a.roiPct - b.roiPct;
+    else cmp = a.projectsCount - b.projectsCount;
+    return sortDir === "asc" ? cmp : -cmp;
+  });
+  const totalPortfolios = sortedRows.length;
+  const totalPages = Math.max(1, Math.ceil(totalPortfolios / DASHBOARD_PORTFOLIOS_PAGE_SIZE));
+  const page = Math.min(dashboardPortfoliosPage, totalPages - 1);
+  const start = page * DASHBOARD_PORTFOLIOS_PAGE_SIZE;
+  const pageRows = sortedRows.slice(start, start + DASHBOARD_PORTFOLIOS_PAGE_SIZE);
+
+  const tableSection = createElement("div", { className: "dashboard-table-section min-w-0 flex flex-col gap-4 h-full" });
+  const tableTitle = createElement("h3", { className: "text-sm font-semibold text-slate-800", text: "Portfolios" });
+  tableSection.appendChild(tableTitle);
+
+  const tableWrap = createElement("div", {
+    className: "overflow-x-auto rounded-box border border-slate-200 bg-white flex-1 min-h-0",
+  });
+  const table = document.createElement("table");
+  table.className = "table table-xs table-zebra";
+  const thead = document.createElement("thead");
+  const headerRow = document.createElement("tr");
+  const cellClass = "text-xs text-slate-500 py-1.5";
+  const headerCols: { key: typeof sortKey; label: string }[] = [
+    { key: "name", label: "Portfolio" },
+    { key: "client", label: "Client" },
+    { key: "revenue", label: "Revenue" },
+    { key: "cost", label: "Cost" },
+    { key: "margin", label: "Margen" },
+    { key: "roi", label: "ROI" },
+    { key: "projects", label: "Projects" },
+  ];
+  headerCols.forEach(({ key, label }) => {
+    const th = document.createElement("th");
+    th.className = "bg-slate-50 text-slate-500 font-normal border-slate-200 py-2 text-xs cursor-pointer select-none hover:bg-slate-100";
+    const wrap = document.createElement("span");
+    wrap.className = "inline-flex items-center gap-1.5";
+    wrap.textContent = label;
+    const iconWrap = document.createElement("span");
+    iconWrap.className = "inline-flex flex-col justify-center";
+    iconWrap.appendChild(makeTableSortIcon(sortKey === key, sortDir));
+    wrap.appendChild(iconWrap);
+    th.appendChild(wrap);
+    th.addEventListener("click", () => {
+      dashboardPortfoliosSortKey = key;
+      dashboardPortfoliosSortDir = sortKey === key && sortDir === "asc" ? "desc" : "asc";
+      dashboardPortfoliosPage = 0;
+      render();
+    });
+    headerRow.appendChild(th);
+  });
+  thead.appendChild(headerRow);
+  table.appendChild(thead);
+
+  const tbody = document.createElement("tbody");
+  pageRows.forEach((row) => {
+    const tr = document.createElement("tr");
+    tr.className = "border-slate-100 cursor-pointer hover:bg-slate-50";
+    tr.addEventListener("click", () => {
+      selectedPortfolioId = row.portfolio.id;
+      activeSection = "portfolio-details";
+      render();
+    });
+    const marginStr = row.revenue > 0 ? (((row.revenue - row.cost) / row.revenue) * 100).toFixed(1) + "%" : "—";
+    const roiStr = row.cost > 0 ? (((row.revenue - row.cost) / row.cost) * 100).toFixed(1) + "%" : "—";
+    tr.appendChild(createElement("td", { className: cellClass + " font-medium text-slate-700", text: row.portfolio.name }));
+    tr.appendChild(createElement("td", { className: cellClass + " text-slate-600", text: row.client }));
+    tr.appendChild(createElement("td", { className: cellClass + " text-slate-600", text: formatCurrency(row.revenue) }));
+    tr.appendChild(createElement("td", { className: cellClass + " text-slate-600", text: formatCurrency(row.cost) }));
+    tr.appendChild(createElement("td", { className: cellClass + " text-slate-600", text: marginStr }));
+    tr.appendChild(createElement("td", { className: cellClass + " text-slate-600", text: roiStr }));
+    tr.appendChild(createElement("td", { className: cellClass + " text-slate-600", text: String(row.projectsCount) }));
+    tbody.appendChild(tr);
+  });
+  table.appendChild(tbody);
+  tableWrap.appendChild(table);
+  tableSection.appendChild(tableWrap);
+
+  const pagerRow = createElement("div", {
+    className: "dashboard-pagination flex items-center justify-between gap-2 mt-2 text-xs text-slate-500 flex-wrap",
+  });
+  const startIdx = totalPortfolios === 0 ? 0 : page * DASHBOARD_PORTFOLIOS_PAGE_SIZE + 1;
+  const endIdx = totalPortfolios === 0 ? 0 : Math.min((page + 1) * DASHBOARD_PORTFOLIOS_PAGE_SIZE, totalPortfolios);
+  pagerRow.appendChild(
+    createElement("span", {
+      className: "text-xs text-slate-500",
+      text: totalPortfolios === 0 ? "No portfolios" : `Showing ${startIdx}-${endIdx} of ${totalPortfolios}`,
+    }),
+  );
+  const pagerBtns = createElement("div", { className: "flex items-center gap-1" });
+  const prevBtn = createElement("button", {
+    className: "btn btn-ghost btn-sm btn-square rounded-md border border-slate-200 text-slate-500",
+    text: "‹",
+  }) as HTMLButtonElement;
+  const nextBtn = createElement("button", {
+    className: "btn btn-ghost btn-sm btn-square rounded-md border border-slate-200 text-slate-500",
+    text: "›",
+  }) as HTMLButtonElement;
+  prevBtn.disabled = page <= 0;
+  nextBtn.disabled = page >= totalPages - 1 || totalPages <= 1;
+  prevBtn.addEventListener("click", (e) => {
+    e.preventDefault();
+    if (page <= 0) return;
+    dashboardPortfoliosPage = page - 1;
+    render();
+  });
+  nextBtn.addEventListener("click", (e) => {
+    e.preventDefault();
+    if (page >= totalPages - 1) return;
+    dashboardPortfoliosPage = page + 1;
+    render();
+  });
+  pagerBtns.appendChild(prevBtn);
+  pagerBtns.appendChild(nextBtn);
+  pagerRow.appendChild(pagerBtns);
+  tableSection.appendChild(pagerRow);
+
+  wrap.appendChild(tableSection);
+
+  return wrap;
+}
+
 function renderPortfolioDetails(): HTMLElement {
   const wrap = createElement("div", { className: "flex flex-col gap-4" });
+  wrap.id = "portfolio-details-content";
 
   if (selectedPortfolioId == null) {
     const emptyProse = createElement("div", { className: PROSE_CONTENT });
@@ -1384,6 +2591,13 @@ function renderPortfolioDetails(): HTMLElement {
     ? related.find((p) => p.id === topRevenueProject.projectId)?.name ?? "—"
     : "—";
 
+  // Projects with activity (revenue or cost) in the selected period — used for count and summary
+  const relatedInPeriod = related.filter((proj) => {
+    const rev = revenueByProject.find((r) => r.projectId === proj.id)?.revenue ?? 0;
+    const cost = costByProject.find((c) => c.projectId === proj.id)?.cost ?? 0;
+    return rev > 0 || cost > 0;
+  });
+
   const operativeMargin =
     totalRevenue > 0 ? (((totalRevenue - totalCost) / totalRevenue) * 100).toFixed(2) + "%" : "—";
   const roi = totalCost > 0 ? (((totalRevenue - totalCost) / totalCost) * 100).toFixed(2) + "%" : "—";
@@ -1472,7 +2686,7 @@ function renderPortfolioDetails(): HTMLElement {
     invertChangeColor?: boolean;
   };
   const allStatItems: StatItem[] = [
-    { title: "Project count", value: String(related.length), change: null, vsLabel: `vs. ${prevPeriodLabel}`, icon: iconProjects, color: "text-indigo-600" },
+    { title: "Project count", value: String(relatedInPeriod.length), change: null, vsLabel: `vs. ${prevPeriodLabel}`, icon: iconProjects, color: "text-indigo-600" },
     { title: "Revenue", value: formatCurrency(totalRevenue), change: revenueChange, vsLabel: `vs. ${formatCurrency(totalRevenuePrev)} ${prevPeriodLabel}`, icon: iconRevenue, color: "text-success" },
     { title: "Top project by revenue", value: topProjectName, change: null, vsLabel: `Year ${currentYear}`, icon: iconTrophy, color: "text-secondary" },
     { title: "Total costs", value: formatCurrency(totalCost), change: costChange, vsLabel: `vs. ${formatCurrency(totalCostPrev)} ${prevPeriodLabel}`, icon: iconCost, color: "text-error", invertChangeColor: true },
@@ -1535,8 +2749,74 @@ function renderPortfolioDetails(): HTMLElement {
     return stat;
   }
 
+  const leadsRow = createElement("div", {
+    className: "portfolio-details-leads rounded-none bg-white border border-slate-200/80 p-4 min-w-0",
+  });
+  const leadsInner = createElement("div", {
+    className: "flex flex-wrap items-center justify-between gap-4",
+  });
+  const leftBlock = createElement("div", { className: "flex flex-wrap items-center gap-10 shrink-0" });
+  const leadItem = (label: string, value: string | null) => {
+    const div = createElement("div", { className: "flex items-center gap-2 min-w-0" });
+    const iconWrap = createElement("div", {
+      className: "shrink-0 w-8 h-8 rounded-lg bg-slate-100 flex items-center justify-center text-slate-500 [&_svg]:w-4 [&_svg]:h-4",
+    });
+    const userSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    userSvg.setAttribute("fill", "none");
+    userSvg.setAttribute("viewBox", "0 0 24 24");
+    userSvg.setAttribute("stroke", "currentColor");
+    userSvg.setAttribute("stroke-width", "1.5");
+    userSvg.setAttribute("stroke-linecap", "round");
+    userSvg.setAttribute("stroke-linejoin", "round");
+    userSvg.innerHTML =
+      "<path d=\"M15.75 6a3.75 3.75 0 11-7.5 0 3.75 3.75 0 017.5 0zM4 21v-2a4 4 0 014-4h3.5M20 21v-2a4 4 0 00-4-4h-3.5\"/>";
+    iconWrap.appendChild(userSvg);
+    div.appendChild(iconWrap);
+    const textWrap = createElement("div", { className: "flex flex-col min-w-0" });
+    textWrap.appendChild(createElement("span", { className: "text-[0.65rem] font-medium text-slate-500 uppercase tracking-wide", text: label }));
+    textWrap.appendChild(createElement("span", { className: "text-sm font-medium text-slate-800 truncate", text: value ?? "—" }));
+    div.appendChild(textWrap);
+    return div;
+  };
+  leftBlock.appendChild(leadItem("Client Manager", portfolio.clientManager));
+  leftBlock.appendChild(leadItem("Technical Client Manager", portfolio.technicalClientManager));
+  leadsInner.appendChild(leftBlock);
+
+  const periodLabel =
+    q === "last-year" ? "Last Year" : q == null ? "This Year" : `Q${q}`;
+  const periodRangeLabel =
+    q === "last-year" || q == null
+      ? String(dataYear)
+      : q === 1
+        ? "Jan–Mar"
+        : q === 2
+          ? "Apr–Jun"
+          : q === 3
+            ? "Jul–Sep"
+            : "Oct–Dec";
+  const periodRangeText = q === "last-year" || q == null ? String(dataYear) : `${periodRangeLabel} ${dataYear}`;
+
+  const summaryRight = createElement("div", {
+    className: "flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 border-l border-slate-200 pl-4 shrink-0",
+  });
+  const projectsCountEl = createElement("span", {
+    className: "font-medium text-slate-600",
+    text: `${relatedInPeriod.length} project${relatedInPeriod.length !== 1 ? "s" : ""}`,
+  });
+  const periodEl = createElement("span", { text: `· ${periodLabel}` });
+  const periodRangeEl = createElement("span", {
+    className: "text-[0.7rem] text-slate-400",
+    text: `· ${periodRangeText}`,
+  });
+  summaryRight.appendChild(projectsCountEl);
+  summaryRight.appendChild(periodEl);
+  summaryRight.appendChild(periodRangeEl);
+  leadsInner.appendChild(summaryRight);
+  leadsRow.appendChild(leadsInner);
+  wrap.appendChild(leadsRow);
+
   const statsRow = createElement("div", {
-    className: "grid grid-cols-2 lg:grid-cols-4 gap-3 min-w-0",
+    className: "grid grid-cols-2 lg:grid-cols-4 gap-3 min-w-0 portfolio-details-stats",
   });
   statItemsAll.forEach((item) => {
     const cell = createElement("div", {
@@ -1547,7 +2827,7 @@ function renderPortfolioDetails(): HTMLElement {
   });
 
   const chartsRow = createElement("div", {
-    className: "grid grid-cols-1 lg:grid-cols-2 gap-3 w-full items-stretch",
+    className: "grid grid-cols-1 lg:grid-cols-2 gap-3 w-full items-stretch portfolio-details-charts",
   });
 
   const monthLabels = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -1812,7 +3092,11 @@ function renderPortfolioDetails(): HTMLElement {
     else if (sortKey === "cost") cmp = a.cost - b.cost;
     else if (sortKey === "margin") cmp = (a.rev > 0 ? (a.rev - a.cost) / a.rev : 0) - (b.rev > 0 ? (b.rev - b.cost) / b.rev : 0);
     else if (sortKey === "roi") cmp = (a.cost > 0 ? (a.rev - a.cost) / a.cost : 0) - (b.cost > 0 ? (b.rev - b.cost) / b.cost : 0);
-    else cmp = (a.sowActive === b.sowActive ? 0 : a.sowActive ? -1 : 1);
+    else if (sortKey === "sowEndDate") {
+      const da = a.proj.sowEndDate ?? "";
+      const db = b.proj.sowEndDate ?? "";
+      cmp = da.localeCompare(db);
+    } else cmp = (a.sowActive === b.sowActive ? 0 : a.sowActive ? -1 : 1);
     return sortDir === "asc" ? cmp : -cmp;
   });
   const totalProjects = sortedRows.length;
@@ -1821,13 +3105,15 @@ function renderPortfolioDetails(): HTMLElement {
   const start = page * PROJECTS_PAGE_SIZE;
   const pageRows = sortedRows.slice(start, start + PROJECTS_PAGE_SIZE);
 
-  const tableSection = createElement("div", { className: "min-w-0 flex flex-col gap-4 h-full" });
+  const tableSection = createElement("div", { className: "min-w-0 flex flex-col gap-4 h-full portfolio-details-table" });
   const tableTitle = createElement("h3", { className: "text-lg font-bold text-slate-800", text: "Projects" });
   tableSection.appendChild(tableTitle);
 
-  const tableWrap = createElement("div", { className: "overflow-x-auto rounded-box border border-slate-200 bg-white flex-1 min-h-0" });
+  const tableWrap = createElement("div", {
+    className: "overflow-x-auto rounded-box border border-slate-200 bg-white flex-1 min-h-0",
+  });
   const table = document.createElement("table");
-  table.className = "table table-xs";
+  table.className = "table table-xs table-zebra";
   const thead = document.createElement("thead");
   const headerRow = document.createElement("tr");
   const cellClass = "text-xs text-slate-500 py-1.5";
@@ -1838,7 +3124,8 @@ function renderPortfolioDetails(): HTMLElement {
     { key: "cost", label: "Cost" },
     { key: "margin", label: "Margen" },
     { key: "roi", label: "ROI" },
-    { key: "sow", label: "SOW status" },
+    { key: "sowEndDate", label: "SOW End Date" },
+    { key: "sow", label: "SOW Status" },
   ];
   function makeSortIcon(isActive: boolean, direction: "asc" | "desc"): SVGElement {
     const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -1884,8 +3171,19 @@ function renderPortfolioDetails(): HTMLElement {
     const tr = document.createElement("tr");
     tr.className = "border-slate-100";
     const nameTd = document.createElement("td");
-    nameTd.className = `${cellClass} font-medium text-slate-700`;
-    nameTd.textContent = proj.name;
+    nameTd.className = cellClass;
+    const nameBtn = createElement("button", {
+      type: "button",
+      className: "font-medium text-slate-700 hover:text-indigo-600 hover:underline text-left cursor-pointer border-0 bg-transparent shadow-none outline-none min-h-0 h-auto p-0",
+      text: proj.name,
+    }) as HTMLButtonElement;
+    nameBtn.addEventListener("click", () => {
+      selectedProjectId = proj.id;
+      selectedPortfolioId = proj.portfolioId;
+      activeSection = "project-details";
+      render();
+    });
+    nameTd.appendChild(nameBtn);
     tr.appendChild(nameTd);
     tr.appendChild(createElement("td", { className: cellClass + " text-slate-600", text: proj.funding ?? "—" }));
     tr.appendChild(createElement("td", { className: cellClass + " text-slate-600", text: formatCurrency(rev) }));
@@ -1902,6 +3200,7 @@ function renderPortfolioDetails(): HTMLElement {
     statusWrap.appendChild(statusDot);
     statusWrap.appendChild(statusLabel);
     statusTd.appendChild(statusWrap);
+    tr.appendChild(createElement("td", { className: cellClass + " text-slate-600", text: proj.sowEndDate ?? "—" }));
     tr.appendChild(statusTd);
     tbody.appendChild(tr);
   });
@@ -1909,7 +3208,9 @@ function renderPortfolioDetails(): HTMLElement {
   tableWrap.appendChild(table);
   tableSection.appendChild(tableWrap);
 
-  const paginationBar = createElement("div", { className: "flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500" });
+  const paginationBar = createElement("div", {
+    className: "flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 portfolio-details-pagination",
+  });
   paginationBar.appendChild(
     createElement("span", {
       text: totalProjects === 0 ? "Showing 0 of 0" : `Showing ${start + 1}-${Math.min(start + PROJECTS_PAGE_SIZE, totalProjects)} of ${totalProjects}`,
@@ -1937,7 +3238,9 @@ function renderPortfolioDetails(): HTMLElement {
   paginationBar.appendChild(navWrap);
   tableSection.appendChild(paginationBar);
 
-  const treemapAndTeamRow = createElement("div", { className: "grid grid-cols-1 lg:grid-cols-[1.5fr_1fr] gap-6 min-w-0 items-stretch" });
+  const treemapAndTeamRow = createElement("div", {
+    className: "grid grid-cols-1 lg:grid-cols-[1.5fr_1fr] gap-6 min-w-0 items-stretch portfolio-details-treemap-team",
+  });
   const totalRev = revenueByProject.reduce((s, r) => s + r.revenue, 0);
   const treemapItems = related
     .map((proj) => ({
@@ -2065,18 +3368,33 @@ function renderPortfolioDetails(): HTMLElement {
     treemapAndTeamRow.appendChild(treemapSection);
   }
 
-  const roleMap = new Map<string, { count: number; people: { name: string; projectName: string }[] }>();
-  members.forEach((m) => {
+  // Members active in the selected period (assignment overlaps at least one forecast month)
+  const membersInPeriod = members.filter((m) =>
+    forecastMonths.some((monthStr) => isMonthInAssignment(m, monthStr)),
+  );
+
+  // Per role: count each person once (same person in multiple projects = 1), only for period-active members
+  const roleMap = new Map<string, { personProjects: Map<string, string[]> }>();
+  membersInPeriod.forEach((m) => {
     const proj = related.find((p) => p.id === m.projectId);
     const projectName = proj?.name ?? "—";
     const role = m.mercerRole?.trim() || "—";
-    if (!roleMap.has(role)) roleMap.set(role, { count: 0, people: [] });
-    const r = roleMap.get(role)!;
-    r.count += 1;
-    r.people.push({ name: m.employeeName, projectName });
+    const nameKey = m.employeeName?.trim() || "—";
+    if (!roleMap.has(role)) roleMap.set(role, { personProjects: new Map() });
+    const personProjects = roleMap.get(role)!.personProjects;
+    if (!personProjects.has(nameKey)) personProjects.set(nameKey, []);
+    const projects = personProjects.get(nameKey)!;
+    if (!projects.includes(projectName)) projects.push(projectName);
   });
   const roleGroups = Array.from(roleMap.entries())
-    .map(([role, data]) => ({ role, ...data }))
+    .map(([role, data]) => ({
+      role,
+      count: data.personProjects.size,
+      people: Array.from(data.personProjects.entries()).map(([name, projects]) => ({
+        name,
+        projectName: projects.length > 1 ? `${projects[0]} (+${projects.length - 1})` : projects[0],
+      })),
+    }))
     .sort((a, b) => b.count - a.count);
 
   if (roleGroups.length > 0) {
@@ -2087,7 +3405,7 @@ function renderPortfolioDetails(): HTMLElement {
     });
     const chartInner = createElement("div", { className: "w-full max-w-lg flex flex-col" });
     const titleRow = createElement("div", { className: "flex justify-between items-center border-b border-slate-100 pb-2 mb-3" });
-    titleRow.appendChild(createElement("h3", { className: "text-base font-semibold text-slate-800 tracking-tight m-0", text: "Team by role" }));
+    titleRow.appendChild(createElement("h3", { className: "text-base font-semibold text-slate-800 tracking-tight m-0", text: "Team by Role" }));
     const totalBadge = createElement("span", { className: "inline-flex items-center gap-1.5 rounded-full bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-600" });
     totalBadge.appendChild(document.createTextNode("Total: "));
     const totalNum = createElement("span", { className: "font-semibold tabular-nums text-slate-800", text: String(totalPeople) });
@@ -2211,32 +3529,25 @@ function renderHelpLinksSection(): HTMLElement {
     return td;
   }
 
-  const headerRow = createElement("div", { className: "flex flex-row items-start justify-between gap-3 mb-4" });
-  const headerText = createElement("div");
-  const title = createElement("h2", { text: "Useful links" });
-  const subtitle = createElement("p", {
-    className: "m-0 text-xs text-slate-500",
-    text: "Quick access to helpful documentation and tools.",
+  const headerRow = createElement("div", {
+    className: "flex flex-row items-start justify-end gap-3 mt-[-1.5rem] mb-1",
   });
-  headerText.appendChild(title);
-  headerText.appendChild(subtitle);
   const addBtn = createElement("button", {
     className: BTN_PRIMARY_SM,
-    text: "Add link",
+    text: "Add",
   }) as HTMLButtonElement;
   addBtn.type = "button";
-  headerRow.appendChild(headerText);
   headerRow.appendChild(addBtn);
   section.appendChild(headerRow);
 
   function openLinkModal(existing?: UsefulLink) {
     const overlay = createModalOverlay();
-    const modal = createModalBox();
+    const modal = createModalBox("border-0");
     modal.addEventListener("click", (e) => e.stopPropagation());
 
-    const modalHeader = createElement("div", { className: "flex items-center justify-between gap-3 mb-2" });
+    const modalHeader = createElement("div", { className: "flex items-center justify-between gap-3 pb-3 mb-0" });
     const modalTitle = createElement("h3", {
-      className: "m-0 text-[0.85rem] font-semibold text-slate-700",
+      className: "m-0 text-[0.85rem] font-semibold text-slate-800",
       text: existing ? "Edit link" : "Add link",
     });
     const closeBtn = createElement("button", {
@@ -2249,54 +3560,63 @@ function renderHelpLinksSection(): HTMLElement {
     modalHeader.appendChild(closeBtn);
     modal.appendChild(modalHeader);
 
-    const modalBody = createElement("div", { className: "mt-2" });
-    const form = createElement("form", { className: "flex flex-col gap-3 p-4 bg-base-200/50 rounded-none" }) as HTMLFormElement;
+    const separator = createElement("div", { className: "border-b border-slate-100 mb-3" });
+    modal.appendChild(separator);
 
-    const nameGroup = createElement("label", { className: INPUT_WITH_LABEL_INSIDE }) as HTMLLabelElement;
-    const nameLabelSpan = createElement("span", { className: "shrink-0", text: "Name" });
+    const rowClass = "flex items-center gap-3 w-full";
+    const labelClass = "text-xs text-slate-500 font-normal shrink-0 w-24";
+    const inputClass =
+      "input input-bordered input-sm flex-1 min-w-0 text-xs border border-slate-200 rounded-md bg-slate-50 text-slate-800 min-h-8 focus:bg-white focus:border-indigo-400 focus:outline-none focus:ring-1 focus:ring-indigo-400/30";
+
+    const modalBody = createElement("div", { className: "mt-2" });
+    const form = createElement("form", { className: "flex flex-col gap-3" }) as HTMLFormElement;
+
+    const nameGroup = createElement("div", { className: rowClass });
+    const nameLabel = createElement("label", { className: labelClass, text: "Name" }) as HTMLLabelElement;
+    nameLabel.htmlFor = "modal-help-name";
     const nameInput = createElement("input") as HTMLInputElement;
     nameInput.id = "modal-help-name";
     nameInput.name = "name";
     nameInput.autocomplete = "off";
-    nameInput.className = INPUT_GROW;
+    nameInput.className = inputClass;
     nameInput.type = "text";
-    nameInput.placeholder = "e.g. Portfolio dashboard";
+    nameInput.placeholder = "";
     nameInput.value = existing?.name ?? "";
-    nameGroup.appendChild(nameLabelSpan);
+    nameGroup.appendChild(nameLabel);
     nameGroup.appendChild(nameInput);
 
-    const urlGroup = createElement("label", { className: INPUT_WITH_LABEL_INSIDE }) as HTMLLabelElement;
-    const urlLabelSpan = createElement("span", { className: "shrink-0", text: "URL" });
+    const urlGroup = createElement("div", { className: rowClass });
+    const urlLabel = createElement("label", { className: labelClass, text: "URL" }) as HTMLLabelElement;
+    urlLabel.htmlFor = "modal-help-url";
     const urlInput = createElement("input") as HTMLInputElement;
     urlInput.id = "modal-help-url";
     urlInput.name = "url";
     urlInput.autocomplete = "off";
-    urlInput.className = INPUT_GROW;
-    urlInput.type = "url";
-    urlInput.placeholder = "https://...";
+    urlInput.className = inputClass;
+    urlInput.type = "text";
+    urlInput.placeholder = "";
     urlInput.value = existing?.url ?? "";
-    urlGroup.appendChild(urlLabelSpan);
+    urlGroup.appendChild(urlLabel);
     urlGroup.appendChild(urlInput);
 
-    const formActions = createElement("div", { className: "flex gap-2 justify-end mt-1" });
-    const submitBtn = createElement("button", {
-      className: BTN_PRIMARY_SM,
-      text: existing ? "Save" : "Add",
-    }) as HTMLButtonElement;
-    submitBtn.type = "submit";
+    const formActions = createElement("div", { className: "flex gap-2 justify-end pt-2 border-t border-slate-100" });
     const cancelBtn = createElement("button", {
       className: BTN_GHOST_SM,
       text: "Cancel",
     }) as HTMLButtonElement;
     cancelBtn.type = "button";
-    formActions.appendChild(submitBtn);
+    const submitBtn = createElement("button", {
+      className: BTN_PRIMARY_SM,
+      text: existing ? "Save" : "Add",
+    }) as HTMLButtonElement;
+    submitBtn.type = "submit";
     formActions.appendChild(cancelBtn);
+    formActions.appendChild(submitBtn);
 
     form.appendChild(nameGroup);
     form.appendChild(urlGroup);
     form.appendChild(formActions);
-    modalBody.appendChild(form);
-    modal.appendChild(modalBody);
+    modal.appendChild(form);
     overlay.appendChild(modal);
 
     function closeModal() {
@@ -2308,25 +3628,57 @@ function renderHelpLinksSection(): HTMLElement {
     closeBtn.addEventListener("click", closeModal);
     cancelBtn.addEventListener("click", closeModal);
 
-    form.addEventListener("submit", (e) => {
-      e.preventDefault();
+    async function doSave() {
       const name = nameInput.value.trim() || urlInput.value.trim() || "Untitled";
       const url = urlInput.value.trim();
       if (!url) {
         alert("Please enter a URL.");
         return;
       }
+
       if (existing) {
+        if (supabase) {
+          const { error } = await supabase
+            .from("useful_links")
+            .update({ name: name || null, url })
+            .eq("id", existing.id);
+          if (error) {
+            alert(`Could not update link: ${error.message}`);
+            return;
+          }
+        }
         const idx = usefulLinks.findIndex((l) => l.id === existing.id);
         if (idx >= 0) {
           usefulLinks[idx] = { ...usefulLinks[idx], name, url };
         }
       } else {
-        const newId = Math.max(0, ...usefulLinks.map((l) => l.id)) + 1;
-        usefulLinks.push({ id: newId, name, url });
+        if (supabase) {
+          const { data, error } = await supabase
+            .from("useful_links")
+            .insert({ name: name || null, url })
+            .select("id")
+            .single();
+          if (error) {
+            alert(`Could not add link: ${error.message}`);
+            return;
+          }
+          const insertedId = data?.id != null ? Number((data as { id: number }).id) : null;
+          if (insertedId != null) {
+            usefulLinks.push({ id: insertedId, name, url });
+          }
+        } else {
+          const newId = Math.max(0, ...usefulLinks.map((l) => l.id)) + 1;
+          usefulLinks.push({ id: newId, name, url });
+        }
       }
+
       closeModal();
       render();
+    }
+
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      void doSave();
     });
 
     document.body.appendChild(overlay);
@@ -2339,39 +3691,85 @@ function renderHelpLinksSection(): HTMLElement {
     openLinkModal();
   }, true);
 
-  const tableWrapper = createElement("div", { className: "mt-2 overflow-visible rounded-none border border-base-200 bg-base-100" });
+  const tableWrapper = createElement("div", {
+    className: "mt-10 overflow-x-auto rounded-box border border-slate-200 bg-white",
+  });
   const table = document.createElement("table");
-  table.className = TABLE_BASE;
+  table.className = "table table-xs table-zebra";
+
+  const sortKey = linksSortKey;
+  const sortDir = linksSortDir;
+
   const thead = document.createElement("thead");
-  thead.className = THEAD_BASE;
   const headerRowHelp = document.createElement("tr");
-  ["Name", "URL", "Actions"].forEach((text) => {
+  const headerCols: { key: typeof linksSortKey; label: string }[] = [
+    { key: "name", label: "Name" },
+    { key: "url", label: "URL" },
+  ];
+  headerCols.forEach(({ key, label }) => {
     const th = document.createElement("th");
-    th.textContent = text;
-    th.className = TH_BASE + (text === "Actions" ? " text-right w-px whitespace-nowrap" : "");
+    th.className =
+      "bg-slate-50 text-slate-500 font-normal border-slate-200 py-2 text-xs cursor-pointer select-none hover:bg-slate-100";
+    const wrap = document.createElement("span");
+    wrap.className = "inline-flex items-center gap-1.5";
+    wrap.textContent = label;
+    const iconWrap = document.createElement("span");
+    iconWrap.className = "inline-flex flex-col justify-center";
+    iconWrap.appendChild(makeTableSortIcon(sortKey === key, sortDir));
+    wrap.appendChild(iconWrap);
+    th.appendChild(wrap);
+    th.addEventListener("click", () => {
+      linksSortKey = key;
+      linksSortDir = sortKey === key && sortDir === "asc" ? "desc" : "asc";
+      linksPage = 0;
+      render();
+    });
     headerRowHelp.appendChild(th);
   });
+  const actionsTh = document.createElement("th");
+  actionsTh.className = "bg-slate-50 text-slate-500 font-normal border-slate-200 py-2 text-xs text-center w-px whitespace-nowrap";
+  actionsTh.textContent = "Actions";
+  headerRowHelp.appendChild(actionsTh);
   thead.appendChild(headerRowHelp);
   table.appendChild(thead);
 
   const tbody = document.createElement("tbody");
-  if (usefulLinks.length === 0) {
+
+  const sortedLinks = [...usefulLinks].sort((a, b) => {
+    let cmp = 0;
+    if (linksSortKey === "name") cmp = (a.name ?? "").localeCompare(b.name ?? "");
+    else cmp = (a.url ?? "").localeCompare(b.url ?? "");
+    return linksSortDir === "asc" ? cmp : -cmp;
+  });
+
+  const total = sortedLinks.length;
+  const maxPage = Math.max(1, Math.ceil(total / LINKS_PAGE_SIZE));
+  if (linksPage >= maxPage) linksPage = Math.max(0, maxPage - 1);
+
+  if (total === 0) {
     const tr = document.createElement("tr");
     const td = document.createElement("td");
     td.colSpan = 3;
-    td.className = TD_BASE + " text-sm text-slate-500";
-    td.textContent = "No links yet. Use \"Add link\" to create one.";
+    td.className = "text-xs text-slate-500 py-1.5";
+    td.textContent = "No links yet. Use \"Add\" to create one.";
     tr.appendChild(td);
     tbody.appendChild(tr);
   } else {
-    usefulLinks.forEach((link) => {
+    const startIndex = linksPage * LINKS_PAGE_SIZE;
+    const pageItems = sortedLinks.slice(startIndex, startIndex + LINKS_PAGE_SIZE);
+
+    pageItems.forEach((link) => {
       const tr = document.createElement("tr");
-      tr.className = TR_BODY_BASE;
-      tr.appendChild(createHelpCell(link.name || "—"));
+      tr.className = "border-slate-100";
+      const cellClass = "text-xs text-slate-600 py-1.5";
+      const nameTd = document.createElement("td");
+      nameTd.className = cellClass;
+      nameTd.textContent = link.name || "—";
+      tr.appendChild(nameTd);
       const urlCell = document.createElement("td");
-      urlCell.className = TD_BASE;
+      urlCell.className = cellClass;
       const urlBtn = createElement("button", {
-        className: BTN_GHOST_XS_LINK,
+        className: "btn btn-ghost btn-xs p-0 min-h-0 h-auto text-xs font-normal text-slate-600 hover:text-slate-800 hover:bg-slate-100 border-0",
         text: link.url,
       }) as HTMLButtonElement;
       urlBtn.type = "button";
@@ -2381,21 +3779,52 @@ function renderHelpLinksSection(): HTMLElement {
       urlCell.appendChild(urlBtn);
       tr.appendChild(urlCell);
       const actionsTd = document.createElement("td");
-      actionsTd.className = TD_BASE + " text-right whitespace-nowrap";
-      const editBtn = createElement("button", { className: BTN_GHOST_XS_LINK, text: "Edit" }) as HTMLButtonElement;
+      actionsTd.className = "py-1.5 text-center whitespace-nowrap";
+      const actionsWrap = document.createElement("div");
+      actionsWrap.className = "flex items-center justify-center gap-2";
+      const editBtn = document.createElement("button");
       editBtn.type = "button";
+      editBtn.className = "btn btn-ghost btn-xs btn-square min-h-0 h-7 w-7 p-0 text-slate-500 hover:text-slate-700 hover:bg-slate-100 border-0";
+      editBtn.setAttribute("aria-label", "Edit");
+      const editSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      editSvg.setAttribute("class", "w-4 h-4");
+      editSvg.setAttribute("viewBox", "0 0 24 24");
+      editSvg.setAttribute("fill", "none");
+      editSvg.setAttribute("stroke", "currentColor");
+      editSvg.setAttribute("stroke-width", "2");
+      editSvg.setAttribute("stroke-linecap", "round");
+      editSvg.setAttribute("stroke-linejoin", "round");
+      editSvg.innerHTML = "<path d=\"M12 20h9\"/><path d=\"M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z\"/>";
+      editBtn.appendChild(editSvg);
       editBtn.addEventListener("click", () => openLinkModal(link));
-      const deleteBtn = createElement("button", {
-        className: BTN_GHOST_XS_LINK_ERROR,
-        text: "Delete",
-      }) as HTMLButtonElement;
+      const deleteBtn = document.createElement("button");
       deleteBtn.type = "button";
-      deleteBtn.addEventListener("click", () => {
+      deleteBtn.className = "btn btn-ghost btn-xs btn-square min-h-0 h-7 w-7 p-0 text-slate-500 hover:text-slate-700 hover:bg-slate-100 border-0";
+      deleteBtn.setAttribute("aria-label", "Delete");
+      const trashSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      trashSvg.setAttribute("class", "w-4 h-4");
+      trashSvg.setAttribute("viewBox", "0 0 24 24");
+      trashSvg.setAttribute("fill", "none");
+      trashSvg.setAttribute("stroke", "currentColor");
+      trashSvg.setAttribute("stroke-width", "2");
+      trashSvg.setAttribute("stroke-linecap", "round");
+      trashSvg.setAttribute("stroke-linejoin", "round");
+      trashSvg.innerHTML = "<polyline points=\"3 6 5 6 21 6\"/><path d=\"M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2\"/><line x1=\"10\" y1=\"11\" x2=\"10\" y2=\"17\"/><line x1=\"14\" y1=\"11\" x2=\"14\" y2=\"17\"/>";
+      deleteBtn.appendChild(trashSvg);
+      deleteBtn.addEventListener("click", async () => {
+        if (supabase) {
+          const { error } = await supabase.from("useful_links").delete().eq("id", link.id);
+          if (error) {
+            alert(`Could not delete link: ${error.message}`);
+            return;
+          }
+        }
         usefulLinks = usefulLinks.filter((l) => l.id !== link.id);
         render();
       });
-      actionsTd.appendChild(editBtn);
-      actionsTd.appendChild(deleteBtn);
+      actionsWrap.appendChild(editBtn);
+      actionsWrap.appendChild(deleteBtn);
+      actionsTd.appendChild(actionsWrap);
       tr.appendChild(actionsTd);
       tbody.appendChild(tr);
     });
@@ -2404,6 +3833,49 @@ function renderHelpLinksSection(): HTMLElement {
   table.appendChild(tbody);
   tableWrapper.appendChild(table);
   section.appendChild(tableWrapper);
+
+  const pagerRow = createElement("div", {
+    className: "flex items-center justify-between gap-2 mt-2 text-xs text-slate-500 flex-wrap",
+  });
+  const startIndex = total === 0 ? 0 : linksPage * LINKS_PAGE_SIZE + 1;
+  const endIndex = total === 0 ? 0 : Math.min((linksPage + 1) * LINKS_PAGE_SIZE, total);
+  const info = createElement("span", {
+    className: "text-xs text-slate-500",
+    text: total === 0 ? "No links" : `Showing ${startIndex}-${endIndex} of ${total}`,
+  });
+  pagerRow.appendChild(info);
+
+  const pagerBtns = createElement("div", { className: "flex items-center gap-1" });
+  const prevBtn = createElement("button", {
+    className: "btn btn-ghost btn-sm btn-square rounded-md border border-slate-200 text-slate-500",
+    text: "‹",
+  }) as HTMLButtonElement;
+  const nextBtn = createElement("button", {
+    className: "btn btn-ghost btn-sm btn-square rounded-md border border-slate-200 text-slate-500",
+    text: "›",
+  }) as HTMLButtonElement;
+
+  prevBtn.disabled = linksPage <= 0;
+  nextBtn.disabled = linksPage >= maxPage - 1 || maxPage <= 1;
+
+  prevBtn.addEventListener("click", (e) => {
+    e.preventDefault();
+    if (linksPage <= 0) return;
+    linksPage -= 1;
+    render();
+  });
+  nextBtn.addEventListener("click", (e) => {
+    e.preventDefault();
+    if (linksPage >= maxPage - 1) return;
+    linksPage += 1;
+    render();
+  });
+
+  pagerBtns.appendChild(prevBtn);
+  pagerBtns.appendChild(nextBtn);
+  pagerRow.appendChild(pagerBtns);
+  section.appendChild(pagerRow);
+
   return section;
 }
 
@@ -2484,8 +3956,110 @@ function renderProjectDetails(): HTMLElement {
 
   if (activeProjectDetailsTab === "details") {
     const detailsBlock = createElement("div", {
-      className: "mt-2 flex flex-col gap-1",
+      className: "mt-2 flex flex-col gap-4",
     });
+    const projectMembers = projectTeamMembers.filter((m) => m.projectId === project.id);
+    const resourcesRow = createElement("div", {
+      className: "rounded-none bg-white border border-slate-200/80 p-4 min-w-0",
+    });
+    const resourcesScrollWrap = createElement("div", {
+      className: "relative w-full",
+    });
+    const resourcesInner = createElement("div", {
+      className:
+        "flex flex-nowrap items-center gap-8 overflow-x-auto overflow-y-hidden scroll-smooth [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
+    });
+    const resourceItem = (role: string, name: string) => {
+      const div = createElement("div", { className: "flex items-center gap-2 shrink-0" });
+      const iconWrap = createElement("div", {
+        className: "shrink-0 w-8 h-8 rounded-lg bg-slate-100 flex items-center justify-center text-slate-500 [&_svg]:w-4 [&_svg]:h-4",
+      });
+      const userSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      userSvg.setAttribute("fill", "none");
+      userSvg.setAttribute("viewBox", "0 0 24 24");
+      userSvg.setAttribute("stroke", "currentColor");
+      userSvg.setAttribute("stroke-width", "1.5");
+      userSvg.setAttribute("stroke-linecap", "round");
+      userSvg.setAttribute("stroke-linejoin", "round");
+      userSvg.innerHTML =
+        "<path d=\"M15.75 6a3.75 3.75 0 11-7.5 0 3.75 3.75 0 017.5 0zM4 21v-2a4 4 0 014-4h3.5M20 21v-2a4 4 0 00-4-4h-3.5\"/>";
+      iconWrap.appendChild(userSvg);
+      div.appendChild(iconWrap);
+      const textWrap = createElement("div", { className: "flex flex-col min-w-0" });
+      textWrap.appendChild(createElement("span", { className: "text-[0.65rem] font-medium text-slate-500 uppercase tracking-wide", text: role || "—" }));
+      textWrap.appendChild(createElement("span", { className: "text-sm font-medium text-slate-800 truncate", text: name || "—" }));
+      div.appendChild(textWrap);
+      return div;
+    };
+    if (projectMembers.length > 0) {
+      const sortedByRole = [...projectMembers].sort((a, b) => {
+        const roleA = (a.mercerRole ?? "").trim().toLowerCase();
+        const roleB = (b.mercerRole ?? "").trim().toLowerCase();
+        const cmp = roleA.localeCompare(roleB);
+        if (cmp !== 0) return cmp;
+        return (a.employeeName ?? "").localeCompare(b.employeeName ?? "");
+      });
+      sortedByRole.forEach((m) => {
+        resourcesInner.appendChild(resourceItem(m.mercerRole?.trim() ?? "", m.employeeName?.trim() ?? ""));
+      });
+      const resourcesPrev = createElement("button", {
+        type: "button",
+        className:
+          "btn btn-sm btn-circle btn-ghost absolute left-0 top-1/2 -translate-y-1/2 z-10 " +
+          "bg-white/90 border border-slate-200 shadow-sm hover:bg-slate-50 text-slate-600 invisible pointer-events-none",
+      }) as HTMLButtonElement;
+      const resourcesNext = createElement("button", {
+        type: "button",
+        className:
+          "btn btn-sm btn-circle btn-ghost absolute right-0 top-1/2 -translate-y-1/2 z-10 " +
+          "bg-white/90 border border-slate-200 shadow-sm hover:bg-slate-50 text-slate-600 invisible pointer-events-none",
+      }) as HTMLButtonElement;
+      const updateResourcesNavVisibility = () => {
+        const needsScroll = resourcesInner.scrollWidth > resourcesInner.clientWidth;
+        if (needsScroll) {
+          resourcesPrev.classList.remove("invisible", "pointer-events-none");
+          resourcesNext.classList.remove("invisible", "pointer-events-none");
+        } else {
+          resourcesPrev.classList.add("invisible", "pointer-events-none");
+          resourcesNext.classList.add("invisible", "pointer-events-none");
+        }
+      };
+      const resourcesChevron = (right: boolean) => {
+        const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        s.setAttribute("class", "w-4 h-4");
+        s.setAttribute("fill", "none");
+        s.setAttribute("viewBox", "0 0 24 24");
+        s.setAttribute("stroke", "currentColor");
+        s.setAttribute("stroke-width", "2");
+        s.innerHTML = right
+          ? '<path stroke-linecap="round" stroke-linejoin="round" d="M8.25 4.5l7.5 7.5-7.5 7.5"/>'
+          : '<path stroke-linecap="round" stroke-linejoin="round" d="M15.75 19.5L8.25 12l7.5-7.5"/>';
+        return s;
+      };
+      resourcesPrev.appendChild(resourcesChevron(false));
+      resourcesNext.appendChild(resourcesChevron(true));
+      resourcesPrev.addEventListener("click", () => {
+        resourcesInner.scrollBy({ left: -220, behavior: "smooth" });
+      });
+      resourcesNext.addEventListener("click", () => {
+        resourcesInner.scrollBy({ left: 220, behavior: "smooth" });
+      });
+      resourcesScrollWrap.appendChild(resourcesInner);
+      resourcesScrollWrap.appendChild(resourcesPrev);
+      resourcesScrollWrap.appendChild(resourcesNext);
+      requestAnimationFrame(() => {
+        updateResourcesNavVisibility();
+        const ro = new ResizeObserver(() => updateResourcesNavVisibility());
+        ro.observe(resourcesScrollWrap);
+      });
+    } else {
+      resourcesInner.appendChild(
+        createElement("p", { className: "text-sm text-slate-500", text: "No team members yet. Add them in the Halo Resources tab." }),
+      );
+      resourcesScrollWrap.appendChild(resourcesInner);
+    }
+    resourcesRow.appendChild(resourcesScrollWrap);
+    detailsBlock.appendChild(resourcesRow);
     const isEditMode = projectDetailsEditMode;
     const sowEndRaw = project.sowEndDate;
     const today = new Date();
@@ -2679,33 +4253,6 @@ function renderProjectDetails(): HTMLElement {
       );
     }
 
-    const hasRed = project.scopeTimeline === "Red" || project.risks === "Red" || project.capacityVsPlan === "Red";
-    const hasAmber = project.scopeTimeline === "Amber" || project.risks === "Amber" || project.capacityVsPlan === "Amber";
-    const allGreen =
-      project.scopeTimeline === "Green" && project.risks === "Green" && project.capacityVsPlan === "Green";
-    let overallStatus: "Green" | "Amber" | "Red" | null = null;
-    if (hasRed) overallStatus = "Red";
-    else if (hasAmber) overallStatus = "Amber";
-    else if (allGreen) overallStatus = "Green";
-    const overallBadge = createElement("span", {
-      className:
-        "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[0.65rem] font-semibold " +
-        (overallStatus === "Green"
-          ? "border-emerald-200 bg-emerald-50 text-emerald-700"
-          : overallStatus === "Amber"
-            ? "border-amber-200 bg-amber-50 text-amber-700"
-            : overallStatus === "Red"
-              ? "border-red-200 bg-red-50 text-red-700"
-              : "border-slate-200 bg-slate-100 text-slate-600"),
-    });
-    const overallDot = createElement("span", {
-      className:
-        "shrink-0 w-1.5 h-1.5 rounded-full " +
-        (overallStatus === "Green" ? "bg-emerald-500" : overallStatus === "Amber" ? "bg-amber-500" : overallStatus === "Red" ? "bg-red-500" : "bg-slate-400"),
-    });
-    overallBadge.appendChild(overallDot);
-    overallBadge.appendChild(document.createTextNode(overallStatus ?? ""));
-
     const stackStorage = (project.techStack ?? "")
       .split(",")
       .map((s) => s.trim())
@@ -2769,36 +4316,127 @@ function renderProjectDetails(): HTMLElement {
       setTimeout(() => document.addEventListener("click", close), 0);
     });
 
+    function normalizeUrl(s: string): string {
+      const t = s.trim();
+      if (!t) return t;
+      if (/^https?:\/\//i.test(t)) return t;
+      if (!/\s/.test(t) && t.includes(".")) return "https://" + t;
+      return t;
+    }
+    function isUrlLike(s: string | null): boolean {
+      if (!s || !s.trim()) return false;
+      const t = s.trim();
+      return /^https?:\/\//i.test(t) || (!/\s/.test(t) && t.includes("."));
+    }
+    function urlHref(s: string): string {
+      const t = s.trim();
+      if (/^https?:\/\//i.test(t)) return t;
+      return "https://" + t;
+    }
+    function makeTextCell(
+      label: string,
+      value: string | null,
+      dbColumn: "sow_link" | "hubspot_deal" | "netsuite_project_code",
+      projectKey: "sowLink" | "hubspotDeal" | "netsuiteProjectCode",
+    ) {
+      const input = document.createElement("input");
+      input.type = "text";
+      input.className =
+        "input input-sm flex-1 min-w-0 w-full text-xs text-slate-800 min-h-7 py-1 px-2 rounded-lg border border-slate-200 bg-white";
+      input.placeholder = "";
+      input.value = value ?? "";
+      input.disabled = !isEditMode;
+      input.addEventListener("blur", async () => {
+        const val = input.value.trim() || null;
+        const p = projects.find((x) => x.id === project.id);
+        if (p && (p[projectKey] !== val)) {
+          p[projectKey] = val;
+          if (supabase) await supabase.from("projects").update({ [dbColumn]: val }).eq("id", project.id);
+          render();
+        }
+      });
+      return input;
+    }
+    function makeUrlCell(
+      value: string | null,
+      dbColumn: "sow_link" | "hubspot_deal",
+      projectKey: "sowLink" | "hubspotDeal",
+    ): HTMLElement {
+      if (!isEditMode && value && isUrlLike(value)) {
+        const a = document.createElement("a");
+        a.href = urlHref(value);
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.className = "text-xs text-indigo-600 hover:text-indigo-800 hover:underline truncate min-w-0 max-w-full";
+        a.textContent = value.trim();
+        return a;
+      }
+      const input = document.createElement("input");
+      input.type = "url";
+      input.className =
+        "input input-sm flex-1 min-w-0 w-full text-xs text-slate-800 min-h-7 py-1 px-2 rounded-lg border border-slate-200 bg-white";
+      input.placeholder = "https://";
+      input.value = value ?? "";
+      input.addEventListener("blur", async () => {
+        let val = input.value.trim() || null;
+        if (val) val = normalizeUrl(val);
+        const p = projects.find((x) => x.id === project.id);
+        if (p && (p[projectKey] !== val)) {
+          p[projectKey] = val;
+          if (supabase) await supabase.from("projects").update({ [dbColumn]: val }).eq("id", project.id);
+          render();
+        }
+      });
+      return input;
+    }
+    function makeSowAmountCell() {
+      const input = document.createElement("input");
+      input.type = "number";
+      input.min = "0";
+      input.step = "0.01";
+      input.className =
+        "input input-sm flex-1 min-w-0 w-full text-xs text-slate-800 min-h-7 py-1 px-2 rounded-lg border border-slate-200 bg-white";
+      input.placeholder = "";
+      input.value = project.currentSowAmount != null ? String(project.currentSowAmount) : "";
+      input.disabled = !isEditMode;
+      input.addEventListener("blur", async () => {
+        const raw = input.value.trim();
+        const num = raw === "" ? null : Number(raw);
+        const val = num != null && !Number.isNaN(num) && num >= 0 ? num : null;
+        const p = projects.find((x) => x.id === project.id);
+        if (p && p.currentSowAmount !== val) {
+          p.currentSowAmount = val;
+          if (supabase) await supabase.from("projects").update({ current_sow_amount: val }).eq("id", project.id);
+          render();
+        }
+      });
+      return input;
+    }
+    const sowLinkWrap = createElement("div", { className: "flex flex-wrap items-center gap-1.5 min-w-0 flex-1" });
+    sowLinkWrap.appendChild(makeUrlCell(project.sowLink, "sow_link", "sowLink"));
+    const hubspotWrap = createElement("div", { className: "flex flex-wrap items-center gap-1.5 min-w-0 flex-1" });
+    hubspotWrap.appendChild(makeUrlCell(project.hubspotDeal, "hubspot_deal", "hubspotDeal"));
+    const netsuiteWrap = createElement("div", { className: "flex flex-wrap items-center gap-1.5 min-w-0 flex-1" });
+    netsuiteWrap.appendChild(makeTextCell("Netsuite Project Code", project.netsuiteProjectCode, "netsuite_project_code", "netsuiteProjectCode"));
+    const sowAmountWrap = createElement("div", { className: "flex flex-wrap items-center gap-1.5 min-w-0 flex-1" });
+    const sowAmountDisplay = project.currentSowAmount != null ? formatCurrency(project.currentSowAmount) : "—";
+    sowAmountWrap.appendChild(isEditMode ? makeSowAmountCell() : createElement("span", { className: "text-xs text-slate-800", text: sowAmountDisplay }));
+
+    // Row 1: SOW Link, SOW Amount, SOW End Date, Days Remaining
+    addGridCell("SOW Link", sowLinkWrap);
+    addGridCell("SOW Amount", sowAmountWrap);
     addGridCell("SOW End Date", sowValueWrap);
     addGridCell("Days Remaining", daysValueEl);
-    addGridCell("Overall Status", overallBadge);
+    // Row 2: Hubspot Deal, Netsuite Project Code
+    addGridCell("Hubspot Deal", hubspotWrap);
+    addGridCell("Netsuite Project Code", netsuiteWrap);
+    // Row 3: Scope & Timeline, Risks, Capacity Vs. Plan, Methodology, Stack Tecnológico
     addGridCell("Scope & Timeline", makeStatusDropdown(project.scopeTimeline, "scope_timeline", "scopeTimeline"));
     addGridCell("Risks", makeStatusDropdown(project.risks, "risks", "risks"));
     addGridCell("Capacity Vs. Plan", makeStatusDropdown(project.capacityVsPlan, "capacity_vs_plan", "capacityVsPlan"));
     addGridCell("Methodology", methodologyDropdown);
     addGridCell("Stack Tecnológico", stackWrap, 2);
     detailsCard.appendChild(shortFieldsGrid);
-
-    const descriptionTextarea = document.createElement("textarea");
-    descriptionTextarea.id = "project-description";
-    descriptionTextarea.name = "description";
-    descriptionTextarea.className =
-      "textarea w-full min-h-[80px] rounded-lg p-2.5 text-xs resize-y " +
-      "bg-slate-50 border border-slate-200 text-slate-800 placeholder:text-slate-400 " +
-      "focus:border-slate-300 focus:outline-none focus:ring-1 focus:ring-slate-200";
-    descriptionTextarea.rows = 4;
-    descriptionTextarea.placeholder = "";
-    descriptionTextarea.value = project.description ?? "";
-    descriptionTextarea.disabled = !isEditMode;
-    descriptionTextarea.addEventListener("blur", async () => {
-      const value = descriptionTextarea.value.trim() || null;
-      const p = projects.find((x) => x.id === project.id);
-      if (p && p.description !== value) {
-        p.description = value;
-        if (supabase) await supabase.from("projects").update({ description: value }).eq("id", project.id);
-      }
-    });
-    addRow("Description", descriptionTextarea);
 
     function makeEditableDetailsRow(
       label: string,
@@ -2828,10 +4466,8 @@ function renderProjectDetails(): HTMLElement {
 
     makeEditableDetailsRow("Overall Status Description", "overall_status_description", "overallStatusDescription", project.overallStatusDescription);
     makeEditableDetailsRow("Delivery Highlights", "delivery_highlights", "deliveryHighlights", project.deliveryHighlights);
-    if (overallStatus !== "Green" && overallStatus !== null) {
-      makeEditableDetailsRow("Path To Green", "path_to_green", "pathToGreen", project.pathToGreen);
-    }
     makeEditableDetailsRow("Risks Summary", "risks_summary", "risksSummary", project.risksSummary);
+    makeEditableDetailsRow("Path To Green", "path_to_green", "pathToGreen", project.pathToGreen);
 
     const detailsCardFooter = createElement("div", {
       className: "flex justify-end items-center gap-2 px-4 pb-4",
@@ -2870,7 +4506,6 @@ function renderProjectDetails(): HTMLElement {
           const { error } = await supabase
             .from("projects")
             .update({
-              description: p.description,
               tech_stack: p.techStack,
               methodology: p.methodology,
               scope_timeline: p.scopeTimeline,
@@ -2881,6 +4516,10 @@ function renderProjectDetails(): HTMLElement {
               path_to_green: p.pathToGreen,
               risks_summary: p.risksSummary,
               sow_end_date: p.sowEndDate,
+              sow_link: p.sowLink,
+              hubspot_deal: p.hubspotDeal,
+              netsuite_project_code: p.netsuiteProjectCode,
+              current_sow_amount: p.currentSowAmount,
             })
             .eq("id", project.id);
           if (error) {
@@ -3021,7 +4660,7 @@ function renderProjectDetails(): HTMLElement {
       emailInput.id = "modal-stake-email";
       emailInput.name = "email";
       emailInput.autocomplete = "off";
-      emailInput.placeholder = "nombre@dominio.com";
+      emailInput.placeholder = "";
       emailInput.className = "input input-bordered input-sm flex-1 min-w-0 text-xs border-slate-200 bg-slate-50 text-slate-800 min-h-8 focus:bg-white focus:border-indigo-400 focus:outline-none focus:ring-1 focus:ring-indigo-400/30";
       emailInput.type = "email";
       emailInput.inputMode = "email";
@@ -3216,9 +4855,11 @@ function renderProjectDetails(): HTMLElement {
       (stakeholderPage + 1) * STAKEHOLDERS_PAGE_SIZE,
     );
     const stakeCellClass = "text-xs text-slate-500 py-1.5";
-    const tableWrap = createElement("div", { className: "overflow-x-auto rounded-box border border-slate-200 bg-white" });
+    const tableWrap = createElement("div", {
+      className: "overflow-x-auto rounded-box border border-slate-200 bg-white",
+    });
     const table = document.createElement("table");
-    table.className = "table table-xs";
+    table.className = "table table-xs table-zebra";
     const thead = document.createElement("thead");
     const headerRow = document.createElement("tr");
     const stakeHeaderCols: { key: typeof stSortKey; label: string }[] = [
@@ -3405,15 +5046,28 @@ function renderProjectDetails(): HTMLElement {
     linksBlock.appendChild(headerRow);
 
     const linksForProject = projectLinks.filter((l) => l.projectId === project.id);
+    const sortedLinks = [...linksForProject].sort((a, b) => {
+      let cmp = 0;
+      if (linksSortKey === "name") cmp = (a.name ?? "").localeCompare(b.name ?? "");
+      else cmp = (a.url ?? "").localeCompare(b.url ?? "");
+      return linksSortDir === "asc" ? cmp : -cmp;
+    });
+    const totalLinks = sortedLinks.length;
+    const maxLinksPage = Math.max(1, Math.ceil(totalLinks / LINKS_PAGE_SIZE));
+    if (linksPage >= maxLinksPage) linksPage = Math.max(0, maxLinksPage - 1);
+    const pageLinks = sortedLinks.slice(
+      linksPage * LINKS_PAGE_SIZE,
+      (linksPage + 1) * LINKS_PAGE_SIZE,
+    );
 
     function openProjectLinkModal(editing?: ProjectLink) {
       const overlay = createModalOverlay();
-      const modal = createModalBox();
+      const modal = createModalBox("border-0");
       modal.addEventListener("click", (e) => e.stopPropagation());
 
-      const modalHeader = createElement("div", { className: "flex items-center justify-between gap-3 mb-2" });
+      const modalHeader = createElement("div", { className: "flex items-center justify-between gap-3 pb-3 mb-0" });
       const modalTitle = createElement("h3", {
-        className: "m-0 text-[0.85rem] font-semibold text-slate-700",
+        className: "m-0 text-[0.85rem] font-semibold text-slate-800",
         text: editing ? "Edit project link" : "Add project link",
       });
       const closeBtn = createElement("button", {
@@ -3426,36 +5080,43 @@ function renderProjectDetails(): HTMLElement {
       modalHeader.appendChild(closeBtn);
       modal.appendChild(modalHeader);
 
-      const modalBody = createElement("div", { className: "mt-2" });
-      const form = createElement("form", { className: "flex flex-col gap-3 p-4 bg-base-200/50 rounded-none" }) as HTMLFormElement;
+      const separator = createElement("div", { className: "border-b border-slate-100 mb-3" });
+      modal.appendChild(separator);
 
-      const nameGroup = createElement("label", { className: INPUT_WITH_LABEL_INSIDE }) as HTMLLabelElement;
-      const nameLabelSpan = createElement("span", { className: "shrink-0", text: "Name" });
+      const rowClass = "flex items-center gap-3 w-full";
+      const labelClass = "text-xs text-slate-500 font-normal shrink-0 w-24";
+      const inputClass = "input input-bordered input-sm flex-1 min-w-0 text-xs border border-slate-200 rounded-md bg-slate-50 text-slate-800 min-h-8 focus:bg-white focus:border-indigo-400 focus:outline-none focus:ring-1 focus:ring-indigo-400/30";
+
+      const form = createElement("form", { className: "flex flex-col gap-3" }) as HTMLFormElement;
+
+      const nameRow = createElement("div", { className: rowClass });
+      const nameLabel = createElement("label", { className: labelClass, text: "Name" }) as HTMLLabelElement;
+      nameLabel.htmlFor = "modal-projlink-name";
       const nameInput = createElement("input") as HTMLInputElement;
       nameInput.id = "modal-projlink-name";
       nameInput.name = "name";
       nameInput.autocomplete = "off";
-      nameInput.className = INPUT_GROW;
+      nameInput.className = inputClass;
       nameInput.type = "text";
-      nameInput.placeholder = "e.g. Project dashboard";
       nameInput.value = editing?.name ?? "";
-      nameGroup.appendChild(nameLabelSpan);
-      nameGroup.appendChild(nameInput);
+      nameRow.appendChild(nameLabel);
+      nameRow.appendChild(nameInput);
 
-      const urlGroup = createElement("label", { className: INPUT_WITH_LABEL_INSIDE }) as HTMLLabelElement;
-      const urlLabelSpan = createElement("span", { className: "shrink-0", text: "URL" });
+      const urlRow = createElement("div", { className: rowClass });
+      const urlLabel = createElement("label", { className: labelClass, text: "URL" }) as HTMLLabelElement;
+      urlLabel.htmlFor = "modal-projlink-url";
       const urlInput = createElement("input") as HTMLInputElement;
       urlInput.id = "modal-projlink-url";
       urlInput.name = "url";
       urlInput.autocomplete = "off";
-      urlInput.className = INPUT_GROW;
-      urlInput.type = "url";
-      urlInput.placeholder = "https://...";
+      urlInput.className = inputClass;
+      urlInput.type = "text";
+      urlInput.placeholder = "";
       urlInput.value = editing?.url ?? "";
-      urlGroup.appendChild(urlLabelSpan);
-      urlGroup.appendChild(urlInput);
+      urlRow.appendChild(urlLabel);
+      urlRow.appendChild(urlInput);
 
-      const formActions = createElement("div", { className: "flex gap-2 justify-end mt-1" });
+      const formActions = createElement("div", { className: "flex gap-2 justify-end pt-2 border-t border-slate-100" });
       const submitBtn = createElement("button", {
         className: BTN_PRIMARY_SM,
         text: editing ? "Save" : "Add",
@@ -3466,14 +5127,13 @@ function renderProjectDetails(): HTMLElement {
         text: "Cancel",
       }) as HTMLButtonElement;
       cancelBtn.type = "button";
-      formActions.appendChild(submitBtn);
       formActions.appendChild(cancelBtn);
+      formActions.appendChild(submitBtn);
 
-      form.appendChild(nameGroup);
-      form.appendChild(urlGroup);
+      form.appendChild(nameRow);
+      form.appendChild(urlRow);
       form.appendChild(formActions);
-      modalBody.appendChild(form);
-      modal.appendChild(modalBody);
+      modal.appendChild(form);
       overlay.appendChild(modal);
 
       function closeModal() {
@@ -3485,25 +5145,65 @@ function renderProjectDetails(): HTMLElement {
       closeBtn.addEventListener("click", closeModal);
       cancelBtn.addEventListener("click", closeModal);
 
-      form.addEventListener("submit", (e) => {
-        e.preventDefault();
+      let linkSaved = false;
+      async function doSave() {
+        if (linkSaved) return;
         const name = nameInput.value.trim() || urlInput.value.trim() || "Untitled";
         const url = urlInput.value.trim();
         if (!url) {
           alert("Please enter a URL.");
           return;
         }
+        linkSaved = true;
         if (editing) {
+          if (supabase) {
+            const { error } = await supabase
+              .from("project_links")
+              .update({ name: name || null, url })
+              .eq("id", editing.id);
+            if (error) {
+              alert(`Could not update link: ${error.message}`);
+              linkSaved = false;
+              return;
+            }
+          }
           const idx = projectLinks.findIndex((l) => l.id === editing.id);
           if (idx >= 0) {
             projectLinks[idx] = { ...projectLinks[idx], name, url };
           }
         } else {
-          const newId = Math.max(0, ...projectLinks.map((l) => l.id)) + 1;
-          projectLinks.push({ id: newId, projectId: project.id, name, url });
+          if (supabase) {
+            const { data, error } = await supabase
+              .from("project_links")
+              .insert({ project_id: project.id, name: name || null, url })
+              .select("id")
+              .single();
+            if (error) {
+              alert(`Could not add link: ${error.message}`);
+              linkSaved = false;
+              return;
+            }
+            const insertedId = data?.id != null ? Number((data as { id: number }).id) : null;
+            if (insertedId != null) {
+              projectLinks.push({ id: insertedId, projectId: project.id, name, url });
+            }
+          } else {
+            const newId = Math.max(0, ...projectLinks.map((l) => l.id)) + 1;
+            projectLinks.push({ id: newId, projectId: project.id, name, url });
+          }
         }
+        linksPage = 0;
         closeModal();
         render();
+      }
+
+      form.addEventListener("submit", (e) => {
+        e.preventDefault();
+        void doSave();
+      });
+      submitBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        void doSave();
       });
 
       document.body.appendChild(overlay);
@@ -3516,15 +5216,34 @@ function renderProjectDetails(): HTMLElement {
       openProjectLinkModal();
     }, true);
 
-    const tableWrapper = createElement("div", { className: "mt-1.5 overflow-x-auto rounded-box border border-slate-200 bg-white" });
-    const table = document.createElement("table");
-    table.className = "table table-xs";
+    const tableWrapper = createElement("div", {
+      className: "mt-1.5 overflow-x-auto rounded-box border border-slate-200 bg-white",
+    });
+  const table = document.createElement("table");
+  table.className = "table table-xs table-zebra";
     const thead = document.createElement("thead");
     const headerRowLinks = document.createElement("tr");
-    ["Name", "URL"].forEach((text) => {
+    const linkHeaderCols: { key: "name" | "url"; label: string }[] = [
+      { key: "name", label: "Name" },
+      { key: "url", label: "URL" },
+    ];
+    linkHeaderCols.forEach(({ key, label }) => {
       const th = document.createElement("th");
-      th.textContent = text;
-      th.className = "bg-slate-50 text-slate-500 font-normal border-slate-200 py-2 text-xs";
+      th.className = "bg-slate-50 text-slate-500 font-normal border-slate-200 py-2 text-xs cursor-pointer select-none hover:bg-slate-100";
+      const wrap = document.createElement("span");
+      wrap.className = "inline-flex items-center gap-1.5";
+      wrap.textContent = label;
+      const iconWrap = document.createElement("span");
+      iconWrap.className = "inline-flex flex-col justify-center";
+      iconWrap.appendChild(makeTableSortIcon(linksSortKey === key, linksSortDir));
+      wrap.appendChild(iconWrap);
+      th.appendChild(wrap);
+      th.addEventListener("click", () => {
+        linksSortKey = key;
+        linksSortDir = linksSortKey === key && linksSortDir === "asc" ? "desc" : "asc";
+        linksPage = 0;
+        render();
+      });
       headerRowLinks.appendChild(th);
     });
     const actionsTh = document.createElement("th");
@@ -3536,7 +5255,7 @@ function renderProjectDetails(): HTMLElement {
 
     const tbody = document.createElement("tbody");
     const linkCellClass = "text-xs text-slate-500 py-1.5";
-    if (linksForProject.length === 0) {
+    if (totalLinks === 0) {
       const tr = document.createElement("tr");
       const td = document.createElement("td");
       td.colSpan = 3;
@@ -3545,17 +5264,17 @@ function renderProjectDetails(): HTMLElement {
       tr.appendChild(td);
       tbody.appendChild(tr);
     } else {
-      linksForProject.forEach((link) => {
+      pageLinks.forEach((link) => {
         const tr = document.createElement("tr");
         tr.className = "border-slate-100";
         const nameTd = document.createElement("td");
-        nameTd.className = linkCellClass + " font-medium text-slate-700";
+        nameTd.className = linkCellClass + " text-slate-600";
         nameTd.textContent = link.name || "—";
         tr.appendChild(nameTd);
         const urlCell = document.createElement("td");
         urlCell.className = linkCellClass + " text-slate-600";
         const urlBtn = createElement("button", {
-          className: "btn btn-ghost btn-xs p-0 min-h-0 h-auto text-xs text-slate-600 hover:text-slate-800 hover:bg-slate-100 border-0",
+          className: "btn btn-ghost btn-xs p-0 min-h-0 h-auto text-xs font-normal text-slate-600 hover:text-slate-800 hover:bg-slate-100 border-0",
           text: link.url,
         }) as HTMLButtonElement;
         urlBtn.type = "button";
@@ -3603,6 +5322,13 @@ function renderProjectDetails(): HTMLElement {
             danger: true,
           });
           if (!confirmed) return;
+          if (supabase) {
+            const { error } = await supabase.from("project_links").delete().eq("id", link.id);
+            if (error) {
+              alert(`Could not delete link: ${error.message}`);
+              return;
+            }
+          }
           projectLinks = projectLinks.filter((l) => l.id !== link.id);
           render();
         });
@@ -3617,41 +5343,76 @@ function renderProjectDetails(): HTMLElement {
     table.appendChild(tbody);
     tableWrapper.appendChild(table);
     linksBlock.appendChild(tableWrapper);
+
+    const linksPagerRow = createElement("div", {
+      className: "flex items-center justify-between gap-2 mt-2 flex-wrap",
+    });
+    const linksPagerInfo = createElement("span", { className: "text-xs text-slate-500" });
+    const linksStart = totalLinks === 0 ? 0 : linksPage * LINKS_PAGE_SIZE + 1;
+    const linksEnd = totalLinks === 0 ? 0 : Math.min((linksPage + 1) * LINKS_PAGE_SIZE, totalLinks);
+    linksPagerInfo.textContent =
+      totalLinks === 0
+        ? "Showing 0 of 0"
+        : `Showing ${linksStart}–${linksEnd} of ${totalLinks}`;
+    linksPagerRow.appendChild(linksPagerInfo);
+    const linksPagerBtns = createElement("div", { className: "flex items-center gap-1" });
+    const linksPrevBtn = createElement("button", {
+      type: "button",
+      className:
+        "btn btn-ghost btn-sm btn-square rounded-md border border-slate-200 text-slate-500 hover:bg-slate-100 hover:border-slate-300 disabled:opacity-40 transition-colors",
+      text: "‹",
+    }) as HTMLButtonElement;
+    const linksNextBtn = createElement("button", {
+      type: "button",
+      className:
+        "btn btn-ghost btn-sm btn-square rounded-md border border-slate-200 text-slate-500 hover:bg-slate-100 hover:border-slate-300 disabled:opacity-40 transition-colors",
+      text: "›",
+    }) as HTMLButtonElement;
+    linksPrevBtn.disabled = linksPage <= 0;
+    linksNextBtn.disabled = linksPage >= maxLinksPage - 1 || maxLinksPage <= 1;
+    linksPrevBtn.addEventListener("click", () => {
+      if (linksPage <= 0) return;
+      linksPage -= 1;
+      render();
+    });
+    linksNextBtn.addEventListener("click", () => {
+      if (linksPage >= maxLinksPage - 1) return;
+      linksPage += 1;
+      render();
+    });
+    linksPagerBtns.appendChild(linksPrevBtn);
+    linksPagerBtns.appendChild(linksNextBtn);
+    linksPagerRow.appendChild(linksPagerBtns);
+    linksBlock.appendChild(linksPagerRow);
+
     wrap.appendChild(linksBlock);
     return wrap;
   }
 
   if (activeProjectDetailsTab === "files") {
     const filesBlock = createElement("div", {
-      className: "mt-2 flex flex-col gap-1 pb-6",
+      className: "mt-1 flex flex-col gap-1 pb-6",
     });
-    const filesHeader = createElement("div", { className: "mb-6" });
-    const filesTitle = createElement("h2", {
-      className: "m-0 mb-1 text-xl font-semibold text-slate-600",
-      text: "Files and assets",
+    const filesTitle = createElement("h3", {
+      className: "m-0 mb-0.5 text-sm font-semibold text-slate-600",
+      text: "Project files",
     });
-    const filesSubtitle = createElement("p", {
-      className: "m-0 text-sm text-slate-500 leading-normal",
-      text: "Documents and attachments that have been uploaded as part of this project.",
-    });
-    filesHeader.appendChild(filesTitle);
-    filesHeader.appendChild(filesSubtitle);
-    filesBlock.appendChild(filesHeader);
+    filesBlock.appendChild(filesTitle);
 
     const dropZone = createElement("div", {
       className:
-        "flex flex-col items-center justify-center min-h-[180px] py-8 px-8 mb-8 border-2 border-dashed border-base-300 rounded-none bg-base-200 cursor-pointer transition-[border-color,background-color] hover:border-base-content/30 hover:bg-base-300 files-drop-zone",
+        "flex flex-col items-center justify-center min-h-[140px] py-6 px-6 mb-4 border border-dashed border-slate-200 rounded-md bg-slate-50 cursor-pointer transition-colors hover:border-slate-300 hover:bg-slate-100/80 files-drop-zone",
     });
     const dropZoneIcon = document.createElement("div");
-    dropZoneIcon.className = "text-slate-400 mb-3";
+    dropZoneIcon.className = "text-slate-400 mb-2";
     dropZoneIcon.innerHTML =
-      '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>';
+      '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>';
     const dropZoneText = document.createElement("p");
-    dropZoneText.className = "m-0 mb-1 text-[0.9375rem] font-medium text-slate-600 [&_u]:underline";
-    dropZoneText.innerHTML = "<u>Click to upload</u> or drag and drop";
+    dropZoneText.className = "m-0 mb-0.5 text-xs font-medium text-slate-600";
+    dropZoneText.textContent = "Click to upload or drag and drop";
     const dropZoneHint = createElement("p", {
-      className: "m-0 text-[0.8125rem] text-slate-500",
-      text: "Maximum file size 50 MB",
+      className: "m-0 text-[0.6875rem] text-slate-500",
+      text: "Max 50 MB · PDF, Word, Excel, images",
     });
     const fileInput = document.createElement("input");
     fileInput.id = "files-drop-zone-input";
@@ -3666,50 +5427,57 @@ function renderProjectDetails(): HTMLElement {
     function openUploadModal(initialFile?: File) {
       droppedFile = initialFile ?? null;
       const overlay = createModalOverlay();
-      const modal = createModalBox();
+      const modal = createModalBox("border-0");
       modal.addEventListener("click", (e) => e.stopPropagation());
-      const modalHeader = createElement("div", { className: "flex items-center justify-between gap-3 mb-2" });
-      const modalTitle = createElement("h3", { className: "m-0 text-[0.85rem] font-semibold text-slate-700", text: "Upload file" });
+      const modalHeader = createElement("div", { className: "flex items-center justify-between gap-3 pb-3 mb-0" });
+      const modalTitle = createElement("h3", { className: "m-0 text-[0.85rem] font-semibold text-slate-800", text: "Upload file" });
       const closeBtn = createElement("button", { className: BTN_MODAL_CLOSE, text: "×" }) as HTMLButtonElement;
       closeBtn.type = "button";
       modalHeader.appendChild(modalTitle);
       modalHeader.appendChild(closeBtn);
       modal.appendChild(modalHeader);
-      const modalBody = createElement("div", { className: "mt-2" });
-      const form = createElement("form", { className: "flex flex-col gap-3 p-4 bg-base-200/50 rounded-none" }) as HTMLFormElement;
-      const titleGroup = createElement("label", { className: INPUT_WITH_LABEL_INSIDE }) as HTMLLabelElement;
-      const titleLabelSpan = createElement("span", { className: "shrink-0", text: "Title" });
+      const separator = createElement("div", { className: "border-b border-slate-100 mb-3" });
+      modal.appendChild(separator);
+      const rowClass = "flex items-center gap-3 w-full";
+      const labelClass = "text-xs text-slate-500 font-normal shrink-0 w-28";
+      const inputClass = "input input-bordered input-sm flex-1 min-w-0 text-xs border border-slate-200 rounded-md bg-slate-50 text-slate-800 min-h-8 focus:bg-white focus:border-indigo-400 focus:outline-none focus:ring-1 focus:ring-indigo-400/30";
+      const textareaClass = "textarea textarea-bordered textarea-sm flex-1 min-w-0 text-xs border border-slate-200 rounded-md bg-slate-50 text-slate-800 min-h-16 focus:bg-white focus:border-indigo-400 focus:outline-none focus:ring-1 focus:ring-indigo-400/30";
+      const form = createElement("form", { className: "flex flex-col gap-3" }) as HTMLFormElement;
+      const titleGroup = createElement("div", { className: rowClass });
+      const titleLabel = createElement("label", { className: labelClass, text: "Title" }) as HTMLLabelElement;
+      titleLabel.htmlFor = "modal-upload-title";
       const titleInput = createElement("input") as HTMLInputElement;
       titleInput.id = "modal-upload-title";
       titleInput.name = "title";
       titleInput.autocomplete = "off";
-      titleInput.className = INPUT_GROW;
+      titleInput.className = inputClass;
       titleInput.type = "text";
       titleInput.required = true;
-      titleInput.placeholder = "e.g. SOW Phase 1";
-      titleGroup.appendChild(titleLabelSpan);
+      titleInput.placeholder = "";
+      titleGroup.appendChild(titleLabel);
       titleGroup.appendChild(titleInput);
-      const descGroup = createElement("div", { className: FORM_GROUP });
-      const descLabel = createElement("label", { className: "label", text: "Description" }) as HTMLLabelElement;
+      const descGroup = createElement("div", { className: rowClass + " items-start" });
+      const descLabel = createElement("label", { className: labelClass, text: "Description" }) as HTMLLabelElement;
       descLabel.htmlFor = "modal-upload-desc";
       const descInput = document.createElement("textarea");
       descInput.id = "modal-upload-desc";
       descInput.name = "description";
-      descInput.className = TEXTAREA_BASE;
+      descInput.className = textareaClass;
       descInput.rows = 3;
-      descInput.placeholder = "Optional description";
+      descInput.placeholder = "";
       descGroup.appendChild(descLabel);
       descGroup.appendChild(descInput);
-      const fileGroup = createElement("div", { className: FORM_GROUP });
-      const fileLabel = createElement("label", { className: "label", text: "File" }) as HTMLLabelElement;
+      const fileGroup = createElement("div", { className: rowClass });
+      const fileLabel = createElement("label", { className: labelClass, text: "File" }) as HTMLLabelElement;
       fileLabel.htmlFor = "modal-upload-file";
       const modalFileInput = document.createElement("input");
       modalFileInput.id = "modal-upload-file";
       modalFileInput.name = "file";
       modalFileInput.type = "file";
       modalFileInput.accept = ".pdf,.doc,.docx,.xls,.xlsx,.jpg,.jpeg,.png,.gif";
+      modalFileInput.className = "file-input file-input-bordered file-input-sm flex-1 min-w-0 text-xs";
       if (droppedFile) {
-        const fileNote = createElement("p", { className: "mt-1 text-[0.8125rem] text-slate-500", text: `Selected: ${droppedFile.name}` });
+        const fileNote = createElement("p", { className: "text-xs text-slate-600 flex-1 min-w-0", text: droppedFile.name });
         fileGroup.appendChild(fileLabel);
         fileGroup.appendChild(fileNote);
       } else {
@@ -3717,11 +5485,11 @@ function renderProjectDetails(): HTMLElement {
         fileGroup.appendChild(fileLabel);
         fileGroup.appendChild(modalFileInput);
       }
-      const formActions = createElement("div", { className: "flex gap-2 justify-end mt-1" });
+      const formActions = createElement("div", { className: "flex gap-2 justify-end pt-2 border-t border-slate-100" });
       const submitBtn = createElement("button", { className: BTN_PRIMARY_SM, text: "Upload" }) as HTMLButtonElement;
       submitBtn.type = "submit";
       const cancelBtn = createElement("button", {
-        className: BTN_OUTLINE_SM,
+        className: BTN_GHOST_SM,
         text: "Cancel",
       }) as HTMLButtonElement;
       cancelBtn.type = "button";
@@ -3731,8 +5499,7 @@ function renderProjectDetails(): HTMLElement {
       form.appendChild(descGroup);
       form.appendChild(fileGroup);
       form.appendChild(formActions);
-      modalBody.appendChild(form);
-      modal.appendChild(modalBody);
+      modal.appendChild(form);
       overlay.appendChild(modal);
 
       function closeModal() {
@@ -3792,17 +5559,17 @@ function renderProjectDetails(): HTMLElement {
     dropZone.addEventListener("dragover", (e) => {
       e.preventDefault();
       e.stopPropagation();
-      dropZone.classList.add("!border-base-content/30", "!bg-base-300");
+      dropZone.classList.add("border-slate-300", "bg-slate-100");
     });
     dropZone.addEventListener("dragleave", (e) => {
       e.preventDefault();
       e.stopPropagation();
-      dropZone.classList.remove("!border-base-content/30", "!bg-base-300");
+      dropZone.classList.remove("border-slate-300", "bg-slate-100");
     });
     dropZone.addEventListener("drop", (e) => {
       e.preventDefault();
       e.stopPropagation();
-      dropZone.classList.remove("!border-base-content/30", "!bg-base-300");
+      dropZone.classList.remove("border-slate-300", "bg-slate-100");
       const file = e.dataTransfer?.files?.[0];
       if (!file || !supabase) return;
       if (file.size > 50 * 1024 * 1024) {
@@ -3814,33 +5581,42 @@ function renderProjectDetails(): HTMLElement {
 
     filesBlock.appendChild(dropZone);
 
-    const attachedSection = createElement("div", { className: "mt-8" });
+    const attachedSection = createElement("div", { className: "mt-4" });
     const attachedTitle = createElement("h3", {
-      className: "m-0 mb-1 text-[1.0625rem] font-semibold text-slate-600",
+      className: "m-0 mb-0.5 text-sm font-semibold text-slate-600",
       text: "Attached files",
     });
-    const attachedSubtitle = createElement("p", {
-      className: "m-0 mb-4 text-sm text-slate-500",
-      text: "Files and assets that have been attached to this project.",
-    });
     attachedSection.appendChild(attachedTitle);
-    attachedSection.appendChild(attachedSubtitle);
-    const filesTableWrapper = createElement("div", { className: "mt-2 overflow-visible rounded-none border border-base-200 bg-base-100" });
-    const filesTableScroll = createElement("div", { className: "w-full overflow-x-hidden overflow-y-visible" });
+    const filesTableWrapper = createElement("div", {
+      className: "mt-1.5 overflow-x-auto rounded-box border border-slate-200 bg-white",
+    });
     const filesTable = document.createElement("table");
-    filesTable.className = TABLE_BASE;
+    filesTable.className = "table table-xs";
 
     async function refreshFilesList() {
       if (!filesTable.isConnected) return;
       filesTable.querySelector("tbody")?.remove();
+
+      const loadingBody = document.createElement("tbody");
+      const loadingTr = document.createElement("tr");
+      const loadingTd = document.createElement("td");
+      loadingTd.colSpan = 4;
+      loadingTd.className = "text-xs text-slate-500 py-1.5";
+      loadingTd.textContent = "Loading files...";
+      loadingTr.appendChild(loadingTd);
+      loadingBody.appendChild(loadingTr);
+      filesTable.appendChild(loadingBody);
+
       const tbody = document.createElement("tbody");
       if (!supabase) {
         const tr = document.createElement("tr");
-        tr.appendChild(
-          createCell("Storage is not configured.", "mt-1.5 text-[0.78rem] text-slate-500"),
-        );
-        tr.querySelector("td")!.colSpan = 4;
+        const td = document.createElement("td");
+        td.colSpan = 4;
+        td.className = "text-xs text-slate-500 py-1.5";
+        td.textContent = "Storage is not configured.";
+        tr.appendChild(td);
         tbody.appendChild(tr);
+        filesTable.querySelector("tbody")?.remove();
         filesTable.appendChild(tbody);
         return;
       }
@@ -3851,10 +5627,11 @@ function renderProjectDetails(): HTMLElement {
         const tr = document.createElement("tr");
         const td = document.createElement("td");
         td.colSpan = 4;
-        td.className = TD_BASE + " text-sm text-slate-500";
+        td.className = "text-xs text-slate-500 py-1.5";
         td.textContent = error.message.includes("Bucket not found") ? "Files storage is not set up yet." : `Error: ${error.message}`;
         tr.appendChild(td);
         tbody.appendChild(tr);
+        filesTable.querySelector("tbody")?.remove();
         filesTable.appendChild(tbody);
         return;
       }
@@ -3863,7 +5640,7 @@ function renderProjectDetails(): HTMLElement {
         const tr = document.createElement("tr");
         const td = document.createElement("td");
         td.colSpan = 4;
-        td.className = TD_BASE + " text-sm text-slate-500";
+        td.className = "text-xs text-slate-500 py-1.5";
         td.textContent = "No files uploaded yet.";
         tr.appendChild(td);
         tbody.appendChild(tr);
@@ -3893,29 +5670,57 @@ function renderProjectDetails(): HTMLElement {
           if (fileInfo?.created_at) created = fileInfo.created_at;
 
           const tr = document.createElement("tr");
-          tr.className = TR_BODY_BASE;
-          tr.appendChild(createCell(title, "font-medium text-slate-600"));
-          tr.appendChild(
-            createCell(
-              description || "—",
-              "text-[0.8125rem] text-slate-500 max-w-[280px]",
-            ),
-          );
-          tr.appendChild(createCell(formatDate(created)));
+          tr.className = "border-slate-100";
+          const cellClass = "text-xs text-slate-600 py-1.5";
+          const titleTd = document.createElement("td");
+          titleTd.className = cellClass;
+          titleTd.textContent = title;
+          tr.appendChild(titleTd);
+          const descTd = document.createElement("td");
+          descTd.className = cellClass + " text-slate-500 max-w-[280px]";
+          descTd.textContent = description || "—";
+          tr.appendChild(descTd);
+          const dateTd = document.createElement("td");
+          dateTd.className = cellClass + " text-slate-500";
+          dateTd.textContent = formatDate(created);
+          tr.appendChild(dateTd);
           const tdActions = document.createElement("td");
-          tdActions.className = TD_BASE + " text-center whitespace-nowrap align-middle w-px";
-          const actionsWrap = createElement("div", {
-            className: "inline-flex items-center justify-center gap-3",
-          });
-          const downloadBtn = createElement("button", { className: BTN_GHOST_XS_LINK, text: "Download" }) as HTMLButtonElement;
+          tdActions.className = "py-1.5 text-center whitespace-nowrap";
+          const actionsWrap = document.createElement("div");
+          actionsWrap.className = "flex items-center justify-center gap-2";
+          const downloadBtn = document.createElement("button");
           downloadBtn.type = "button";
+          downloadBtn.className = "btn btn-ghost btn-xs btn-square min-h-0 h-7 w-7 p-0 text-slate-500 hover:text-slate-700 hover:bg-slate-100 border-0";
+          downloadBtn.setAttribute("aria-label", "Download");
+          const downloadSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+          downloadSvg.setAttribute("class", "w-4 h-4");
+          downloadSvg.setAttribute("viewBox", "0 0 24 24");
+          downloadSvg.setAttribute("fill", "none");
+          downloadSvg.setAttribute("stroke", "currentColor");
+          downloadSvg.setAttribute("stroke-width", "2");
+          downloadSvg.setAttribute("stroke-linecap", "round");
+          downloadSvg.setAttribute("stroke-linejoin", "round");
+          downloadSvg.innerHTML = "<path d=\"M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4\"/><polyline points=\"7 10 12 15 17 10\"/><line x1=\"12\" y1=\"15\" x2=\"12\" y2=\"3\"/>";
+          downloadBtn.appendChild(downloadSvg);
           downloadBtn.addEventListener("click", async () => {
             const { data: signed } = await supabase!.storage.from("sow").createSignedUrl(path, 60);
             if (signed?.signedUrl) window.open(signed.signedUrl, "_blank");
             else alert("Could not generate download link.");
           });
-          const deleteBtn = createElement("button", { className: BTN_GHOST_XS_LINK_ERROR, text: "Delete" }) as HTMLButtonElement;
+          const deleteBtn = document.createElement("button");
           deleteBtn.type = "button";
+          deleteBtn.className = "btn btn-ghost btn-xs btn-square min-h-0 h-7 w-7 p-0 text-slate-500 hover:text-slate-700 hover:bg-slate-100 border-0";
+          deleteBtn.setAttribute("aria-label", "Delete");
+          const trashSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+          trashSvg.setAttribute("class", "w-4 h-4");
+          trashSvg.setAttribute("viewBox", "0 0 24 24");
+          trashSvg.setAttribute("fill", "none");
+          trashSvg.setAttribute("stroke", "currentColor");
+          trashSvg.setAttribute("stroke-width", "2");
+          trashSvg.setAttribute("stroke-linecap", "round");
+          trashSvg.setAttribute("stroke-linejoin", "round");
+          trashSvg.innerHTML = "<polyline points=\"3 6 5 6 21 6\"/><path d=\"M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2\"/><line x1=\"10\" y1=\"11\" x2=\"10\" y2=\"17\"/><line x1=\"14\" y1=\"11\" x2=\"14\" y2=\"17\"/>";
+          deleteBtn.appendChild(trashSvg);
           deleteBtn.addEventListener("click", async () => {
             const confirmed = await openConfirmModal({
               title: "Delete file?",
@@ -3936,28 +5741,29 @@ function renderProjectDetails(): HTMLElement {
         }
       }
       if (!filesTable.isConnected) return;
+      filesTable.querySelector("tbody")?.remove();
       filesTable.appendChild(tbody);
     }
 
     const thead = document.createElement("thead");
-    thead.className = THEAD_BASE;
     const headerRow = document.createElement("tr");
     ["Title", "Description", "Date uploaded", "Actions"].forEach((text) => {
       const th = document.createElement("th");
       th.textContent = text;
-      th.className = TH_BASE + (text === "Actions" ? " text-center w-px whitespace-nowrap" : "");
+      th.className =
+        "bg-slate-50 text-slate-500 font-normal border-slate-200 py-2 text-xs" +
+        (text === "Actions" ? " text-center w-px whitespace-nowrap" : "");
       headerRow.appendChild(th);
     });
     thead.appendChild(headerRow);
     filesTable.appendChild(thead);
-    filesTableScroll.appendChild(filesTable);
-    filesTableWrapper.appendChild(filesTableScroll);
+    filesTableWrapper.appendChild(filesTable);
     attachedSection.appendChild(filesTableWrapper);
     filesBlock.appendChild(attachedSection);
 
-    void refreshFilesList();
-
     wrap.appendChild(filesBlock);
+    // Defer so the table is in the DOM when we check isConnected and append tbody
+    setTimeout(() => void refreshFilesList(), 0);
     return wrap;
   }
 
@@ -4016,7 +5822,7 @@ function renderProjectDetails(): HTMLElement {
     calendarIcon.setAttribute("stroke-linejoin", "round");
     calendarIcon.innerHTML = '<rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><path d="M16 2v4M8 2v4M3 10h18"/>';
     periodTrigger.appendChild(calendarIcon);
-    periodTrigger.appendChild(createElement("span", { className: "text-sm font-normal", text: periodLabel }));
+    periodTrigger.appendChild(createElement("span", { className: "text-xs font-normal", text: periodLabel }));
     periodDropdown.appendChild(periodTrigger);
     const currentYearLabel = new Date().getFullYear();
     const periodOptions: { value: "last-year" | "this-year" | 1 | 2 | 3 | 4; label: string }[] = [
@@ -4033,7 +5839,7 @@ function renderProjectDetails(): HTMLElement {
     });
     periodOptions.forEach(({ value, label }) => {
       const li = createElement("li", {});
-      const btn = createElement("button", { type: "button", className: "text-sm text-slate-600", text: label }) as HTMLButtonElement;
+      const btn = createElement("button", { type: "button", className: "text-xs text-slate-600", text: label }) as HTMLButtonElement;
       btn.addEventListener("click", () => {
         activeProjectFinancialsPeriod = value === "this-year" ? null : value;
         render();
@@ -5070,9 +6876,11 @@ function renderProjectDetails(): HTMLElement {
   );
 
   const teamCellClass = "text-xs text-slate-500 py-1.5";
-  const tableWrapper = createElement("div", { className: "mt-0.5 overflow-x-auto rounded-box border border-slate-200 bg-white" });
+  const tableWrapper = createElement("div", {
+    className: "mt-0.5 overflow-x-auto rounded-box border border-slate-200 bg-white",
+  });
   const table = document.createElement("table");
-  table.className = "table table-xs";
+  table.className = "table table-xs table-zebra";
 
   const thead = document.createElement("thead");
   const headerRow = document.createElement("tr");
@@ -5259,21 +7067,14 @@ function renderProjectDetails(): HTMLElement {
 function renderResourcesSection(): HTMLElement {
   const section = createElement("section");
 
-  const headerRow = createElement("div", { className: "flex flex-row items-start justify-between gap-3 mb-4" });
-  const headerText = createElement("div");
-  const title = createElement("h2", { text: "Resources" });
-  const subtitle = createElement("p", {
-    className: "m-0 text-xs text-slate-500",
-    text: "Create and manage reusable resources for your projects.",
+  const headerRow = createElement("div", {
+    className: "flex flex-row items-start justify-end gap-3 mt-[-1.5rem] mb-1",
   });
-  headerText.appendChild(title);
-  headerText.appendChild(subtitle);
   const addBtn = createElement("button", {
     className: BTN_PRIMARY_SM,
-    text: "Add resource",
+    text: "Add",
   }) as HTMLButtonElement;
   addBtn.type = "button";
-  headerRow.appendChild(headerText);
   headerRow.appendChild(addBtn);
   section.appendChild(headerRow);
 
@@ -5335,7 +7136,7 @@ function renderResourcesSection(): HTMLElement {
     emailInput.id = "modal-res-email";
     emailInput.name = "haloEmail";
     emailInput.autocomplete = "off";
-    emailInput.placeholder = "nombre@dominio.com";
+    emailInput.placeholder = "";
     emailInput.className = inputClass;
     emailInput.type = "email";
     emailInput.inputMode = "email";
@@ -5475,7 +7276,7 @@ function renderResourcesSection(): HTMLElement {
   }, true);
 
   let currentPage = 1;
-  const pageSize = 20;
+  const pageSize = 10;
 
   function openDeleteResourceModal(resource: Resource) {
     const overlay = createModalOverlay();
@@ -5557,39 +7358,23 @@ function renderResourcesSection(): HTMLElement {
   }
 
   const controlsRow = createElement("div", {
-    className: "mt-3 mb-1.5 flex gap-2",
+    className: "mt-1.5 mb-1.5 flex gap-2",
   });
   const searchInput = createElement("input") as HTMLInputElement;
   searchInput.id = "resources-search";
   searchInput.name = "search";
   searchInput.type = "search";
-  searchInput.placeholder = "Search by name or email";
+  searchInput.placeholder = "";
   searchInput.className = "input input-bordered input-sm flex-1";
   searchInput.autocomplete = "off";
-
-  const roleFilterSelect = createElement("select") as HTMLSelectElement;
-  roleFilterSelect.id = "resources-role-filter";
-  roleFilterSelect.name = "roleFilter";
-  roleFilterSelect.className = SELECT_BASE + " min-w-[9rem]";
-  const allOption = createElement("option", { text: "All roles" }) as HTMLOptionElement;
-  allOption.value = "";
-  roleFilterSelect.appendChild(allOption);
-  const uniqueRoles = Array.from(
-    new Set(resources.map((r) => r.mercerRole).filter((r) => r && r.trim().length > 0)),
-  ).sort();
-  uniqueRoles.forEach((role) => {
-    const opt = createElement("option", { text: role }) as HTMLOptionElement;
-    opt.value = role;
-    roleFilterSelect.appendChild(opt);
-  });
-
   controlsRow.appendChild(searchInput);
-  controlsRow.appendChild(roleFilterSelect);
   section.appendChild(controlsRow);
 
-  const tableWrapper = createElement("div", { className: "mt-2 overflow-x-auto rounded-box border border-slate-200 bg-white" });
+  const tableWrapper = createElement("div", {
+    className: "mt-1.5 overflow-x-auto rounded-box border border-slate-200 bg-white",
+  });
   const table = document.createElement("table");
-  table.className = "table table-xs";
+  table.className = "table table-xs table-zebra";
 
   const resSortKey = resourcesSortKey;
   const resSortDir = resourcesSortDir;
@@ -5605,7 +7390,9 @@ function renderResourcesSection(): HTMLElement {
     const th = document.createElement("th");
     th.className =
       "bg-slate-50 text-slate-500 font-normal border-slate-200 py-2 text-xs cursor-pointer select-none hover:bg-slate-100" +
-      (align === "right" ? " text-right" : "");
+      (align === "right" ? " text-right" : "") +
+      (key === "haloEmail" ? " w-[18rem]" : "") +
+      (key === "defaultRate" ? " w-[7rem]" : "");
     const wrap = document.createElement("span");
     wrap.className = "inline-flex items-center gap-1.5" + (align === "right" ? " justify-end" : "");
     wrap.textContent = label;
@@ -5631,27 +7418,17 @@ function renderResourcesSection(): HTMLElement {
 
   const tbody = document.createElement("tbody");
 
-  function closeAllActionMenus() {
-    const openMenus = document.querySelectorAll<HTMLElement>(".actions-menu.visible");
-    openMenus.forEach((menuEl) => {
-    menuEl.classList.add("hidden");
-    menuEl.classList.remove("visible", "flex", "flex-col", "items-stretch");
-  });
-  }
-
   function renderRows() {
     tbody.innerHTML = "";
 
     const query = searchInput.value.trim().toLowerCase();
-    const roleFilter = roleFilterSelect.value;
 
     const filtered = resources.filter((resource) => {
       const matchesQuery =
         !query ||
         resource.name.toLowerCase().includes(query) ||
         (resource.haloEmail ?? "").toLowerCase().includes(query);
-      const matchesRole = !roleFilter || resource.mercerRole === roleFilter;
-      return matchesQuery && matchesRole;
+      return matchesQuery;
     });
 
     const sorted = [...filtered].sort((a, b) => {
@@ -5674,7 +7451,7 @@ function renderResourcesSection(): HTMLElement {
       const td = document.createElement("td");
       td.colSpan = 5;
       td.textContent = "No resources match your filters.";
-      td.className = TD_BASE + " my-2 text-sm text-slate-500";
+      td.className = "text-xs text-slate-500 py-1.5";
       emptyRow.appendChild(td);
       tbody.appendChild(emptyRow);
       return;
@@ -5685,79 +7462,79 @@ function renderResourcesSection(): HTMLElement {
 
     pageItems.forEach((resource) => {
       const row = document.createElement("tr");
-      row.className = TR_BODY_BASE;
+      row.className = "border-slate-100";
+
+      const cellClass = "text-xs text-slate-600 py-1.5";
 
       const nameTd = document.createElement("td");
-      nameTd.className = TD_BASE;
+      nameTd.className = cellClass;
       nameTd.textContent = resource.name;
       row.appendChild(nameTd);
 
       const roleTd = document.createElement("td");
-      roleTd.className = TD_BASE;
+      roleTd.className = cellClass;
       roleTd.textContent = resource.mercerRole || "—";
       row.appendChild(roleTd);
 
       const emailTd = document.createElement("td");
-      emailTd.className = TD_BASE;
+      emailTd.className = cellClass + " w-[18rem]";
       emailTd.textContent = resource.haloEmail || "—";
       row.appendChild(emailTd);
 
       const rateTd = document.createElement("td");
-      rateTd.className = TD_BASE + " text-right";
+      rateTd.className = cellClass + " text-right pr-4";
       rateTd.textContent = formatCurrency(resource.defaultRate ?? 0);
       row.appendChild(rateTd);
 
       const actionsTd = document.createElement("td");
-      actionsTd.className = TD_BASE + " text-right whitespace-nowrap";
-      const menuWrapper = createElement("div", { className: "relative inline-block" });
-      const menuTrigger = createElement("button", {
-        className: BTN_CIRCLE_GHOST,
-        text: "⋮",
-      }) as HTMLButtonElement;
-      menuTrigger.type = "button";
+      actionsTd.className = "py-1.5 pl-1 text-center whitespace-nowrap";
+      const actionsWrap = createElement("div", {
+        className: "flex items-center justify-center gap-2",
+      });
 
-      const menu = createElement("div", { className:
-        "absolute right-0 bottom-full min-w-[120px] rounded-none bg-base-100 border border-base-300 py-1 hidden z-10 actions-menu", });
-      const editAction = createElement("button", {
-        className: "btn btn-ghost btn-sm w-full justify-start text-[0.78rem] text-slate-600 hover:bg-base-200",
-        text: "Edit",
-      }) as HTMLButtonElement;
-      const deleteAction = createElement("button", {
-        className: "w-full py-1.5 px-3 border-none bg-transparent text-left text-[0.78rem] text-red-700 cursor-pointer hover:bg-red-50",
-        text: "Remove",
-      }) as HTMLButtonElement;
-
-      editAction.type = "button";
-      deleteAction.type = "button";
-
-      editAction.addEventListener("click", () => {
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className =
+        "btn btn-ghost btn-xs btn-square min-h-0 h-7 w-7 p-0 text-slate-500 hover:text-slate-700 hover:bg-slate-100 border-0";
+      editBtn.setAttribute("aria-label", "Edit resource");
+      const editIcon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      editIcon.setAttribute("viewBox", "0 0 24 24");
+      editIcon.setAttribute("class", "w-4 h-4");
+      editIcon.setAttribute("fill", "none");
+      editIcon.setAttribute("stroke", "currentColor");
+      editIcon.setAttribute("stroke-width", "2");
+      editIcon.setAttribute("stroke-linecap", "round");
+      editIcon.setAttribute("stroke-linejoin", "round");
+      editIcon.innerHTML =
+        "<path d=\"M12 20h9\"/><path d=\"M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z\"/>";
+      editBtn.appendChild(editIcon);
+      editBtn.addEventListener("click", () => {
         openResourceModal(resource);
       });
 
-      deleteAction.addEventListener("click", async () => {
-        closeAllActionMenus();
+      const deleteBtn = document.createElement("button");
+      deleteBtn.type = "button";
+      deleteBtn.className =
+        "btn btn-ghost btn-xs btn-square min-h-0 h-7 w-7 p-0 text-slate-500 hover:text-slate-700 hover:bg-slate-100 border-0";
+      deleteBtn.setAttribute("aria-label", "Remove resource");
+      const trashSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      trashSvg.setAttribute("class", "w-4 h-4");
+      trashSvg.setAttribute("viewBox", "0 0 24 24");
+      trashSvg.setAttribute("fill", "none");
+      trashSvg.setAttribute("stroke", "currentColor");
+      trashSvg.setAttribute("stroke-width", "2");
+      trashSvg.setAttribute("stroke-linecap", "round");
+      trashSvg.setAttribute("stroke-linejoin", "round");
+      trashSvg.innerHTML =
+        "<polyline points=\"3 6 5 6 21 6\"/><path d=\"M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2\"/><line x1=\"10\" y1=\"11\" x2=\"10\" y2=\"17\"/><line x1=\"14\" y1=\"11\" x2=\"14\" y2=\"17\"/>";
+      deleteBtn.appendChild(trashSvg);
+      deleteBtn.addEventListener("click", () => {
         openDeleteResourceModal(resource);
       });
 
-      menu.appendChild(editAction);
-      menu.appendChild(deleteAction);
-
-      menuTrigger.addEventListener("click", (event) => {
-        event.stopPropagation();
-        const willOpen = !menu.classList.contains("visible");
-        closeAllActionMenus();
-        if (willOpen) {
-          menu.classList.add("visible");
-        }
-      });
-
-      menu.addEventListener("click", (event) => {
-        event.stopPropagation();
-      });
-
-      menuWrapper.appendChild(menuTrigger);
-      menuWrapper.appendChild(menu);
-      actionsTd.appendChild(menuWrapper);
+      actionsWrap.appendChild(editBtn);
+      actionsWrap.appendChild(deleteBtn);
+      actionsTd.appendChild(actionsWrap);
       row.appendChild(actionsTd);
 
       tbody.appendChild(row);
@@ -5765,17 +7542,8 @@ function renderResourcesSection(): HTMLElement {
   }
 
   renderRows();
-  document.addEventListener("click", (e) => {
-    if ((e.target as Element)?.closest?.(".modal-box")) return;
-    closeAllActionMenus();
-  });
 
   searchInput.addEventListener("input", () => {
-    currentPage = 1;
-    renderRows();
-  });
-
-  roleFilterSelect.addEventListener("change", () => {
     currentPage = 1;
     renderRows();
   });
@@ -5785,20 +7553,20 @@ function renderResourcesSection(): HTMLElement {
   section.appendChild(tableWrapper);
 
   const pager = createElement("div", {
-    className: "mt-2 flex items-center justify-between gap-3 text-[0.78rem] text-slate-500",
+    className: "mt-2 flex items-center justify-between gap-2 text-xs text-slate-500 flex-wrap",
   });
   const pagerInfo = createElement("span", {});
-  const pagerControls = createElement("div", { className: "flex gap-1.5" });
+  const pagerControls = createElement("div", { className: "flex items-center gap-1" });
   const prevBtn = createElement("button", {
     className:
-      "btn btn-sm btn-ghost rounded-none",
-    text: "Previous",
+      "btn btn-ghost btn-sm btn-square rounded-md border border-slate-200 text-slate-500 hover:bg-slate-100 hover:border-slate-300 disabled:opacity-40 transition-colors",
+    text: "‹",
   }) as HTMLButtonElement;
   prevBtn.type = "button";
   const nextBtn = createElement("button", {
     className:
-      "btn btn-sm btn-ghost rounded-none",
-    text: "Next",
+      "btn btn-ghost btn-sm btn-square rounded-md border border-slate-200 text-slate-500 hover:bg-slate-100 hover:border-slate-300 disabled:opacity-40 transition-colors",
+    text: "›",
   }) as HTMLButtonElement;
   nextBtn.type = "button";
 
@@ -5810,14 +7578,12 @@ function renderResourcesSection(): HTMLElement {
 
   function updatePager() {
     const query = searchInput.value.trim().toLowerCase();
-    const roleFilter = roleFilterSelect.value;
     const filtered = resources.filter((resource) => {
       const matchesQuery =
         !query ||
         resource.name.toLowerCase().includes(query) ||
         (resource.haloEmail ?? "").toLowerCase().includes(query);
-      const matchesRole = !roleFilter || resource.mercerRole === roleFilter;
-      return matchesQuery && matchesRole;
+      return matchesQuery;
     });
     const total = filtered.length;
     const maxPage = Math.max(1, Math.ceil(total / pageSize));
@@ -5843,14 +7609,12 @@ function renderResourcesSection(): HTMLElement {
 
   nextBtn.addEventListener("click", () => {
     const query = searchInput.value.trim().toLowerCase();
-    const roleFilter = roleFilterSelect.value;
     const filtered = resources.filter((resource) => {
       const matchesQuery =
         !query ||
         resource.name.toLowerCase().includes(query) ||
         (resource.haloEmail ?? "").toLowerCase().includes(query);
-      const matchesRole = !roleFilter || resource.mercerRole === roleFilter;
-      return matchesQuery && matchesRole;
+      return matchesQuery;
     });
     const maxPage = Math.max(1, Math.ceil(filtered.length / pageSize));
     if (currentPage >= maxPage) return;
@@ -5867,45 +7631,38 @@ function renderResourcesSection(): HTMLElement {
 function renderPortfoliosSection(): HTMLElement {
   const section = createElement("section");
 
-  const header = createElement("div", { className: "flex flex-row items-start justify-between gap-3 mb-4" });
-  const headerText = createElement("div");
-  headerText.appendChild(createElement("h2", { text: "Portfolios" }));
-  headerText.appendChild(
-    createElement("p", {
-      className: "m-0 text-xs text-slate-500",
-      text: "Create and manage portfolios.",
-    }),
-  );
+  const header = createElement("div", {
+    className: "flex justify-end mt-[-1.5rem] mb-1",
+  });
   const addBtn = createElement("button", {
     className: BTN_PRIMARY_SM,
-    text: "Add portfolio",
+    text: "Add",
   }) as HTMLButtonElement;
   addBtn.type = "button";
-  header.appendChild(headerText);
   header.appendChild(addBtn);
   section.appendChild(header);
 
   const controlsRow = createElement("div", {
-    className: "mt-3 mb-1.5 flex gap-2",
+    className: "mt-1.5 mb-1.5 flex gap-2",
   });
   const searchInput = createElement("input") as HTMLInputElement;
   searchInput.id = "portfolios-search";
   searchInput.name = "search";
   searchInput.type = "search";
-  searchInput.placeholder = "Search by name or client";
+  searchInput.placeholder = "";
   searchInput.className = "input input-bordered input-sm flex-1";
   searchInput.autocomplete = "off";
   controlsRow.appendChild(searchInput);
   section.appendChild(controlsRow);
 
   function openPortfolioModal(existing?: Portfolio) {
-      const overlay = createModalOverlay();
-      const modal = createModalBox();
-      modal.addEventListener("click", (e) => e.stopPropagation());
+    const overlay = createModalOverlay();
+    const modal = createModalBox("border-0");
+    modal.addEventListener("click", (e) => e.stopPropagation());
 
-    const modalHeader = createElement("div", { className: "flex items-center justify-between gap-3 mb-2" });
+    const modalHeader = createElement("div", { className: "flex items-center justify-between gap-3 pb-3 mb-0" });
     const modalTitle = createElement("h3", {
-      className: "m-0 text-[0.85rem] font-semibold text-slate-700",
+      className: "m-0 text-[0.85rem] font-semibold text-slate-800",
       text: existing ? "Edit portfolio" : "Add portfolio",
     });
     const closeBtn = createElement("button", {
@@ -5916,57 +7673,97 @@ function renderPortfoliosSection(): HTMLElement {
     modalHeader.appendChild(modalTitle);
     modalHeader.appendChild(closeBtn);
     modal.appendChild(modalHeader);
-
+    const separator = createElement("div", { className: "border-b border-slate-100 mb-3" });
+    modal.appendChild(separator);
     const modalBody = createElement("div", { className: "mt-2" });
-    const form = createElement("form", { className: "flex flex-col gap-3 p-4 bg-base-200/50 rounded-none" }) as HTMLFormElement;
 
-    const nameGroup = createElement("label", { className: INPUT_WITH_LABEL_INSIDE }) as HTMLLabelElement;
-    const nameLabelSpan = createElement("span", { className: "shrink-0", text: "Portfolio name" });
+    const form = createElement("form", { className: "flex flex-col gap-3" }) as HTMLFormElement;
+    const rowClass = "flex items-center gap-3 w-full";
+    const labelClass = "text-xs text-slate-500 font-normal shrink-0 w-28";
+    const inputClass =
+      "input input-bordered input-sm flex-1 min-w-0 text-xs border border-slate-200 rounded-md bg-slate-50 text-slate-800 min-h-8 focus:bg-white focus:border-indigo-400 focus:outline-none focus:ring-1 focus:ring-indigo-400/30";
+
+    const nameGroup = createElement("div", { className: rowClass });
+    const nameLabel = createElement("label", { className: labelClass, text: "Portfolio name" }) as HTMLLabelElement;
+    nameLabel.htmlFor = "modal-portfolio-name";
     const nameInput = createElement("input") as HTMLInputElement;
     nameInput.id = "modal-portfolio-name";
     nameInput.name = "name";
     nameInput.autocomplete = "off";
-    nameInput.className = INPUT_GROW;
+    nameInput.className = inputClass;
     nameInput.type = "text";
     nameInput.required = true;
     nameInput.placeholder = "";
-    nameGroup.appendChild(nameLabelSpan);
+    nameGroup.appendChild(nameLabel);
     nameGroup.appendChild(nameInput);
 
-    const clientGroup = createElement("label", { className: INPUT_WITH_LABEL_INSIDE }) as HTMLLabelElement;
-    const clientLabelSpan = createElement("span", { className: "shrink-0", text: "Client" });
+    const clientGroup = createElement("div", { className: rowClass });
+    const clientLabel = createElement("label", { className: labelClass, text: "Customer" }) as HTMLLabelElement;
+    clientLabel.htmlFor = "modal-portfolio-client";
     const clientInput = createElement("input") as HTMLInputElement;
     clientInput.id = "modal-portfolio-client";
     clientInput.name = "client";
     clientInput.autocomplete = "off";
-    clientInput.className = INPUT_GROW;
+    clientInput.className = inputClass;
     clientInput.type = "text";
     clientInput.required = true;
     clientInput.placeholder = "";
-    clientGroup.appendChild(clientLabelSpan);
+    clientGroup.appendChild(clientLabel);
     clientGroup.appendChild(clientInput);
 
-    const actions = createElement("div", { className: "flex gap-2 justify-end mt-1" });
-    const submitBtn = createElement("button", {
-      className: BTN_PRIMARY_SM,
-      text: existing ? "Save changes" : "Save portfolio",
-    }) as HTMLButtonElement;
-    submitBtn.type = "submit";
+    const clientManagerGroup = createElement("div", { className: rowClass });
+    const clientManagerLabel = createElement("label", { className: labelClass, text: "Client Manager" }) as HTMLLabelElement;
+    clientManagerLabel.htmlFor = "modal-portfolio-client-manager";
+    const clientManagerInput = createElement("input") as HTMLInputElement;
+    clientManagerInput.id = "modal-portfolio-client-manager";
+    clientManagerInput.name = "clientManager";
+    clientManagerInput.autocomplete = "off";
+    clientManagerInput.className = inputClass;
+    clientManagerInput.type = "text";
+    clientManagerInput.required = true;
+    clientManagerInput.placeholder = "";
+    clientManagerGroup.appendChild(clientManagerLabel);
+    clientManagerGroup.appendChild(clientManagerInput);
+
+    const technicalClientManagerGroup = createElement("div", { className: rowClass });
+    const technicalClientManagerLabel = createElement("label", { className: labelClass, text: "Technical Client Manager" }) as HTMLLabelElement;
+    technicalClientManagerLabel.htmlFor = "modal-portfolio-technical-client-manager";
+    const technicalClientManagerInput = createElement("input") as HTMLInputElement;
+    technicalClientManagerInput.id = "modal-portfolio-technical-client-manager";
+    technicalClientManagerInput.name = "technicalClientManager";
+    technicalClientManagerInput.autocomplete = "off";
+    technicalClientManagerInput.className = inputClass;
+    technicalClientManagerInput.type = "text";
+    technicalClientManagerInput.required = true;
+    technicalClientManagerInput.placeholder = "";
+    technicalClientManagerGroup.appendChild(technicalClientManagerLabel);
+    technicalClientManagerGroup.appendChild(technicalClientManagerInput);
+
+    const actions = createElement("div", { className: "flex gap-2 justify-end pt-2 border-t border-slate-100" });
     const resetBtn = createElement("button", {
       className: BTN_GHOST_SM,
       text: "Clear",
     }) as HTMLButtonElement;
     resetBtn.type = "button";
+    const submitBtn = createElement("button", {
+      className: BTN_PRIMARY_SM,
+      text: existing ? "Save changes" : "Save portfolio",
+    }) as HTMLButtonElement;
+    submitBtn.type = "submit";
     actions.appendChild(submitBtn);
     actions.appendChild(resetBtn);
 
     form.appendChild(nameGroup);
     form.appendChild(clientGroup);
+    form.appendChild(clientManagerGroup);
+    form.appendChild(technicalClientManagerGroup);
     form.appendChild(actions);
 
     if (existing) {
       nameInput.value = existing.name;
       clientInput.value = existing.client;
+      clientManagerInput.value = existing.clientManager ?? "";
+      technicalClientManagerInput.value = existing.technicalClientManager ?? "";
     }
 
     function closeModal() {
@@ -5985,6 +7782,8 @@ function renderPortfoliosSection(): HTMLElement {
     resetBtn.addEventListener("click", () => {
       nameInput.value = "";
       clientInput.value = "";
+      clientManagerInput.value = "";
+      technicalClientManagerInput.value = "";
       nameInput.focus();
     });
 
@@ -5993,21 +7792,27 @@ function renderPortfoliosSection(): HTMLElement {
 
       const name = nameInput.value.trim();
       const client = clientInput.value.trim();
+      const clientManager = clientManagerInput.value.trim() || null;
+      const technicalClientManager = technicalClientManagerInput.value.trim() || null;
 
       if (!name || !client) {
-        alert("Please enter portfolio name and client.");
+        alert("Please enter portfolio name and customer.");
+        return;
+      }
+      if (!clientManager || !technicalClientManager) {
+        alert("Please enter Client Manager and Technical Client Manager.");
         return;
       }
 
       if (existing) {
         if (!supabase) {
           portfolios = portfolios.map((p) =>
-            p.id === existing.id ? { ...p, name, client } : p,
+            p.id === existing.id ? { ...p, name, client, clientManager, technicalClientManager } : p,
           );
         } else {
           const { error } = await supabase
             .from("portfolios")
-            .update({ name, client })
+            .update({ name, client, client_manager: clientManager, technical_client_manager: technicalClientManager })
             .eq("id", existing.id);
           if (error) {
             alert(`Error updating portfolio: ${error.message}`);
@@ -6015,7 +7820,7 @@ function renderPortfoliosSection(): HTMLElement {
           }
 
           portfolios = portfolios.map((p) =>
-            p.id === existing.id ? { ...p, name, client } : p,
+            p.id === existing.id ? { ...p, name, client, clientManager, technicalClientManager } : p,
           );
         }
       } else {
@@ -6024,6 +7829,8 @@ function renderPortfoliosSection(): HTMLElement {
             id: portfolioIdCounter++,
             name,
             client,
+            clientManager,
+            technicalClientManager,
           };
           portfolios.push(newPortfolio);
           if (selectedPortfolioId == null) {
@@ -6032,8 +7839,8 @@ function renderPortfoliosSection(): HTMLElement {
         } else {
           const { data, error } = await supabase
             .from("portfolios")
-            .insert({ name, client })
-            .select("id, name, client")
+            .insert({ name, client, client_manager: clientManager, technical_client_manager: technicalClientManager })
+            .select("id, name, client, client_manager, technical_client_manager")
             .single();
           if (error || !data) {
             alert(`Error creating portfolio: ${error?.message ?? "Unknown error"}`);
@@ -6043,6 +7850,8 @@ function renderPortfoliosSection(): HTMLElement {
             id: data.id,
             name: data.name,
             client: data.client,
+            clientManager: (data as { client_manager?: string | null }).client_manager ?? null,
+            technicalClientManager: (data as { technical_client_manager?: string | null }).technical_client_manager ?? null,
           };
           portfolios.push(newPortfolio);
           if (selectedPortfolioId == null) {
@@ -6068,29 +7877,49 @@ function renderPortfoliosSection(): HTMLElement {
     openPortfolioModal();
   }, true);
 
-  const tableWrapper = createElement("div", { className: "mt-2 overflow-visible rounded-none border border-base-200 bg-base-100" });
-  const tableScroll = createElement("div", { className: "w-full overflow-x-hidden overflow-y-visible" });
+  const tableWrapper = createElement("div", {
+    className: "mt-1.5 overflow-x-auto rounded-box border border-slate-200 bg-white",
+  });
   const table = document.createElement("table");
-  table.className = TABLE_BASE;
+  table.className = "table table-xs table-zebra";
+
+  let portfoliosSortKey: "name" | "client" | "clientManager" | "technicalClientManager" = "name";
+  let portfoliosSortDir: "asc" | "desc" = "asc";
+  let portfoliosPage = 0;
+  const PORTFOLIOS_PAGE_SIZE = 10;
 
   const thead = document.createElement("thead");
-  thead.className = THEAD_BASE;
   const headerRow = document.createElement("tr");
-  ["Name", "Client"].forEach((label) => {
+  ([
+    { key: "name" as const, label: "Name" },
+    { key: "client" as const, label: "Client" },
+    { key: "clientManager" as const, label: "Client Manager" },
+    { key: "technicalClientManager" as const, label: "Technical Client Manager" },
+  ]).forEach(({ key, label }) => {
     const th = document.createElement("th");
-    th.textContent = label;
-    th.className = TH_BASE;
+    th.className =
+      "bg-slate-50 text-slate-500 font-normal border-slate-200 py-2 text-xs cursor-pointer select-none hover:bg-slate-100";
+    const wrap = document.createElement("span");
+    wrap.className = "inline-flex items-center gap-1.5";
+    wrap.textContent = label;
+    const iconWrap = document.createElement("span");
+    iconWrap.className = "inline-flex flex-col justify-center";
+    iconWrap.appendChild(makeTableSortIcon(portfoliosSortKey === key, portfoliosSortDir));
+    wrap.appendChild(iconWrap);
+    th.appendChild(wrap);
+    th.addEventListener("click", () => {
+      portfoliosSortKey = key;
+      portfoliosSortDir = portfoliosSortKey === key && portfoliosSortDir === "asc" ? "desc" : "asc";
+      portfoliosPage = 0;
+      renderPortfolioRows();
+      renderPortfolioPager();
+    });
     headerRow.appendChild(th);
   });
-  const actionsHeader = document.createElement("th");
-  actionsHeader.className = TH_BASE + " text-right whitespace-nowrap w-14";
-  const gearBtn = createElement("button", {
-    className: BTN_CIRCLE_GHOST,
-    text: "⚙",
-  }) as HTMLButtonElement;
-  gearBtn.type = "button";
-  actionsHeader.appendChild(gearBtn);
-  headerRow.appendChild(actionsHeader);
+  const actionsTh = document.createElement("th");
+  actionsTh.className = "bg-slate-50 text-slate-500 font-normal border-slate-200 py-2 text-xs text-center w-px whitespace-nowrap";
+  actionsTh.textContent = "Actions";
+  headerRow.appendChild(actionsTh);
   thead.appendChild(headerRow);
   table.appendChild(thead);
 
@@ -6108,63 +7937,103 @@ function renderPortfoliosSection(): HTMLElement {
       );
     });
 
-    if (filtered.length === 0) {
+    const sorted = [...filtered].sort((a, b) => {
+      let cmp = 0;
+      if (portfoliosSortKey === "name") cmp = a.name.localeCompare(b.name);
+      else if (portfoliosSortKey === "client") cmp = a.client.localeCompare(b.client);
+      else if (portfoliosSortKey === "clientManager") cmp = (a.clientManager ?? "").localeCompare(b.clientManager ?? "");
+      else cmp = (a.technicalClientManager ?? "").localeCompare(b.technicalClientManager ?? "");
+      return portfoliosSortDir === "asc" ? cmp : -cmp;
+    });
+
+    const total = sorted.length;
+    const maxPage = Math.max(1, Math.ceil(total / PORTFOLIOS_PAGE_SIZE));
+    if (portfoliosPage >= maxPage) portfoliosPage = Math.max(0, maxPage - 1);
+
+    if (total === 0) {
       const emptyRow = document.createElement("tr");
       const td = document.createElement("td");
-      td.colSpan = 3;
+      td.colSpan = 5;
       td.textContent = "No portfolios match your search.";
-      td.className = TD_BASE + " my-2 text-sm text-slate-500";
+      td.className = "text-xs text-slate-500 py-1.5";
       emptyRow.appendChild(td);
       tbody.appendChild(emptyRow);
       return;
     }
 
-    filtered.forEach((portfolio) => {
+    const startIndex = portfoliosPage * PORTFOLIOS_PAGE_SIZE;
+    const pageItems = sorted.slice(startIndex, startIndex + PORTFOLIOS_PAGE_SIZE);
+
+    pageItems.forEach((portfolio) => {
       const row = document.createElement("tr");
-      row.className = TR_BODY_BASE;
+      row.className = "border-slate-100";
+
+      const cellClass = "text-xs text-slate-600 py-1.5";
 
       const nameTd = document.createElement("td");
-      nameTd.className = TD_BASE;
+      nameTd.className = cellClass;
       nameTd.textContent = portfolio.name;
       row.appendChild(nameTd);
 
       const clientTd = document.createElement("td");
-      clientTd.className = TD_BASE;
+      clientTd.className = cellClass;
       clientTd.textContent = portfolio.client;
       row.appendChild(clientTd);
 
+      const clientManagerTd = document.createElement("td");
+      clientManagerTd.className = cellClass;
+      clientManagerTd.textContent = portfolio.clientManager ?? "—";
+      row.appendChild(clientManagerTd);
+
+      const technicalClientManagerTd = document.createElement("td");
+      technicalClientManagerTd.className = cellClass;
+      technicalClientManagerTd.textContent = portfolio.technicalClientManager ?? "—";
+      row.appendChild(technicalClientManagerTd);
+
       const actionsTd = document.createElement("td");
-      actionsTd.className = TD_BASE + " text-right whitespace-nowrap";
+      actionsTd.className = "py-1.5 text-center whitespace-nowrap";
 
-      const menuWrapper = createElement("div", { className: "relative inline-block" });
-      const menuTrigger = createElement("button", {
-        className: BTN_CIRCLE_GHOST,
-        text: "⋮",
-      }) as HTMLButtonElement;
-      menuTrigger.type = "button";
+      const actionsWrap = createElement("div", {
+        className: "flex items-center justify-center gap-2",
+      });
 
-      const menu = createElement("div", { className:
-        "absolute right-0 bottom-full min-w-[120px] rounded-none bg-base-100 border border-base-300 py-1 hidden z-10 actions-menu", });
-      const editAction = createElement("button", {
-        className: "btn btn-ghost btn-sm w-full justify-start text-[0.78rem] text-slate-600 hover:bg-base-200",
-        text: "Edit",
-      }) as HTMLButtonElement;
-      const deleteAction = createElement("button", {
-        className: "w-full py-1.5 px-3 border-none bg-transparent text-left text-[0.78rem] text-red-700 cursor-pointer hover:bg-red-50",
-        text: "Delete",
-      }) as HTMLButtonElement;
-
-      editAction.type = "button";
-      deleteAction.type = "button";
-
-      editAction.addEventListener("click", () => {
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className =
+        "btn btn-ghost btn-xs btn-square min-h-0 h-7 w-7 p-0 text-slate-500 hover:text-slate-700 hover:bg-slate-100 border-0";
+      editBtn.setAttribute("aria-label", "Edit");
+      const editSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      editSvg.setAttribute("class", "w-4 h-4");
+      editSvg.setAttribute("viewBox", "0 0 24 24");
+      editSvg.setAttribute("fill", "none");
+      editSvg.setAttribute("stroke", "currentColor");
+      editSvg.setAttribute("stroke-width", "2");
+      editSvg.setAttribute("stroke-linecap", "round");
+      editSvg.setAttribute("stroke-linejoin", "round");
+      editSvg.innerHTML = "<path d=\"M12 20h9\"/><path d=\"M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z\"/>";
+      editBtn.appendChild(editSvg);
+      editBtn.addEventListener("click", () => {
         openPortfolioModal(portfolio);
       });
 
-      deleteAction.addEventListener("click", async () => {
-        const relatedProjects = projects.filter(
-          (project) => project.portfolioId === portfolio.id,
-        );
+      const deleteBtn = document.createElement("button");
+      deleteBtn.type = "button";
+      deleteBtn.className =
+        "btn btn-ghost btn-xs btn-square min-h-0 h-7 w-7 p-0 text-slate-500 hover:text-slate-700 hover:bg-slate-100 border-0";
+      deleteBtn.setAttribute("aria-label", "Delete");
+      const trashSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      trashSvg.setAttribute("class", "w-4 h-4");
+      trashSvg.setAttribute("viewBox", "0 0 24 24");
+      trashSvg.setAttribute("fill", "none");
+      trashSvg.setAttribute("stroke", "currentColor");
+      trashSvg.setAttribute("stroke-width", "2");
+      trashSvg.setAttribute("stroke-linecap", "round");
+      trashSvg.setAttribute("stroke-linejoin", "round");
+      trashSvg.innerHTML =
+        "<polyline points=\"3 6 5 6 21 6\"/><path d=\"M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2\"/><line x1=\"10\" y1=\"11\" x2=\"10\" y2=\"17\"/><line x1=\"14\" y1=\"11\" x2=\"14\" y2=\"17\"/>";
+      deleteBtn.appendChild(trashSvg);
+      deleteBtn.addEventListener("click", async () => {
+        const relatedProjects = projects.filter((project) => project.portfolioId === portfolio.id);
         const message =
           relatedProjects.length > 0
             ? `This portfolio has ${relatedProjects.length} project(s) linked. Deleting it will also remove those projects. Continue?`
@@ -6195,31 +8064,9 @@ function renderPortfoliosSection(): HTMLElement {
         render();
       });
 
-      menu.appendChild(editAction);
-      menu.appendChild(deleteAction);
-
-      menuTrigger.addEventListener("click", (event) => {
-        event.stopPropagation();
-        const willOpen = !menu.classList.contains("visible");
-        document
-          .querySelectorAll<HTMLElement>(".actions-menu.visible")
-          .forEach((m) => {
-            m.classList.add("hidden");
-            m.classList.remove("visible", "flex", "flex-col", "items-stretch");
-          });
-        if (willOpen) {
-          menu.classList.remove("hidden");
-          menu.classList.add("visible", "flex", "flex-col", "items-stretch");
-        }
-      });
-
-      menu.addEventListener("click", (event) => {
-        event.stopPropagation();
-      });
-
-      menuWrapper.appendChild(menuTrigger);
-      menuWrapper.appendChild(menu);
-      actionsTd.appendChild(menuWrapper);
+      actionsWrap.appendChild(editBtn);
+      actionsWrap.appendChild(deleteBtn);
+      actionsTd.appendChild(actionsWrap);
       row.appendChild(actionsTd);
 
       tbody.appendChild(row);
@@ -6229,13 +8076,82 @@ function renderPortfoliosSection(): HTMLElement {
   renderPortfolioRows();
 
   searchInput.addEventListener("input", () => {
+    portfoliosPage = 0;
     renderPortfolioRows();
+    renderPortfolioPager();
   });
 
   table.appendChild(tbody);
-  tableScroll.appendChild(table);
-  tableWrapper.appendChild(tableScroll);
+  tableWrapper.appendChild(table);
   section.appendChild(tableWrapper);
+
+  const pagerRow = createElement("div", {
+    className: "flex items-center justify-between gap-2 mt-2 text-xs text-slate-500 flex-wrap",
+  });
+
+  function renderPortfolioPager() {
+    pagerRow.innerHTML = "";
+
+    const query = searchInput.value.trim().toLowerCase();
+    const filtered = portfolios.filter((portfolio) => {
+      if (!query) return true;
+      return (
+        portfolio.name.toLowerCase().includes(query) ||
+        portfolio.client.toLowerCase().includes(query)
+      );
+    });
+
+    const total = filtered.length;
+    const maxPage = Math.max(1, Math.ceil(total / PORTFOLIOS_PAGE_SIZE));
+    if (portfoliosPage >= maxPage) portfoliosPage = Math.max(0, maxPage - 1);
+
+    const start = total === 0 ? 0 : portfoliosPage * PORTFOLIOS_PAGE_SIZE + 1;
+    const end = total === 0 ? 0 : Math.min((portfoliosPage + 1) * PORTFOLIOS_PAGE_SIZE, total);
+
+    const info = createElement("span", {
+      className: "text-xs text-slate-500",
+      text: total === 0 ? "No portfolios" : `Showing ${start}-${end} of ${total}`,
+    });
+
+    const btns = createElement("div", { className: "flex items-center gap-1" });
+    const prevBtn = createElement("button", {
+      className: "btn btn-ghost btn-sm btn-square rounded-md border border-slate-200 text-slate-500",
+      text: "‹",
+    }) as HTMLButtonElement;
+    const nextBtn = createElement("button", {
+      className: "btn btn-ghost btn-sm btn-square rounded-md border border-slate-200 text-slate-500",
+      text: "›",
+    }) as HTMLButtonElement;
+
+    prevBtn.disabled = portfoliosPage <= 0;
+    nextBtn.disabled = portfoliosPage >= maxPage - 1 || maxPage <= 1;
+
+    prevBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      if (portfoliosPage <= 0) return;
+      portfoliosPage -= 1;
+      renderPortfolioRows();
+      renderPortfolioPager();
+    });
+
+    nextBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      if (portfoliosPage >= maxPage - 1) return;
+      portfoliosPage += 1;
+      renderPortfolioRows();
+      renderPortfolioPager();
+    });
+
+    btns.appendChild(prevBtn);
+    btns.appendChild(nextBtn);
+
+    pagerRow.appendChild(info);
+    pagerRow.appendChild(btns);
+  }
+
+  renderPortfolioRows();
+  renderPortfolioPager();
+  section.appendChild(pagerRow);
 
   return section;
 }
@@ -6243,32 +8159,23 @@ function renderPortfoliosSection(): HTMLElement {
 function renderProjectsSection(): HTMLElement {
   const section = createElement("section");
 
-  const header = createElement("div", { className: "flex flex-row items-start justify-between gap-3 mb-4" });
-  const headerText = createElement("div");
-  headerText.appendChild(createElement("h2", { text: "Projects" }));
-  headerText.appendChild(
-    createElement("p", {
-      className: "m-0 text-xs text-slate-500",
-      text: "Create and manage projects for a selected portfolio.",
-    }),
-  );
+  const actionsRow = createElement("div", { className: "flex justify-end mt-[-1.5rem] mb-1" });
   const headerAddBtn = createElement("button", {
     className: BTN_PRIMARY_SM,
-    text: "Add project",
+    text: "Add",
   }) as HTMLButtonElement;
   headerAddBtn.type = "button";
-  header.appendChild(headerText);
-  header.appendChild(headerAddBtn);
-  section.appendChild(header);
+  actionsRow.appendChild(headerAddBtn);
+  section.appendChild(actionsRow);
 
   function openProjectModal(existing?: Project) {
-      const overlay = createModalOverlay();
-      const modal = createModalBox();
-      modal.addEventListener("click", (e) => e.stopPropagation());
+    const overlay = createModalOverlay();
+    const modal = createModalBox("border-0");
+    modal.addEventListener("click", (e) => e.stopPropagation());
 
-    const modalHeader = createElement("div", { className: "flex items-center justify-between gap-3 mb-2" });
+    const modalHeader = createElement("div", { className: "flex items-center justify-between gap-3 pb-3 mb-0" });
     const modalTitle = createElement("h3", {
-      className: "m-0 text-[0.85rem] font-semibold text-slate-700",
+      className: "m-0 text-[0.85rem] font-semibold text-slate-800",
       text: existing ? "Edit project" : "Add project",
     });
     const closeBtn = createElement("button", {
@@ -6279,30 +8186,39 @@ function renderProjectsSection(): HTMLElement {
     modalHeader.appendChild(modalTitle);
     modalHeader.appendChild(closeBtn);
     modal.appendChild(modalHeader);
-
+    const separator = createElement("div", { className: "border-b border-slate-100 mb-3" });
+    modal.appendChild(separator);
     const modalBody = createElement("div", { className: "mt-2" });
-    const form = createElement("form", { className: "flex flex-col gap-3 p-4 bg-base-200/50 rounded-none" }) as HTMLFormElement;
 
-    const nameGroup = createElement("label", { className: INPUT_WITH_LABEL_INSIDE }) as HTMLLabelElement;
-    const nameLabelSpan = createElement("span", { className: "shrink-0", text: "Project name" });
+    const form = createElement("form", { className: "flex flex-col gap-3" }) as HTMLFormElement;
+    const rowClass = "flex items-center gap-3 w-full";
+    const labelClass = "text-xs text-slate-500 font-normal shrink-0 w-28";
+    const inputClass =
+      "input input-bordered input-sm flex-1 min-w-0 text-xs border border-slate-200 rounded-md bg-slate-50 text-slate-800 min-h-8 focus:bg-white focus:border-indigo-400 focus:outline-none focus:ring-1 focus:ring-indigo-400/30";
+    const selectClass =
+      "select select-bordered select-sm flex-1 min-w-0 text-xs border border-slate-200 rounded-md bg-slate-50 text-slate-800 min-h-8 focus:bg-white focus:border-indigo-400";
+
+    const nameGroup = createElement("div", { className: rowClass });
+    const nameLabel = createElement("label", { className: labelClass, text: "Project name" }) as HTMLLabelElement;
+    nameLabel.htmlFor = "modal-project-name";
     const nameInput = createElement("input") as HTMLInputElement;
     nameInput.id = "modal-project-name";
     nameInput.name = "name";
     nameInput.autocomplete = "off";
-    nameInput.className = INPUT_GROW;
+    nameInput.className = inputClass;
     nameInput.type = "text";
     nameInput.required = true;
     nameInput.placeholder = "";
-    nameGroup.appendChild(nameLabelSpan);
+    nameGroup.appendChild(nameLabel);
     nameGroup.appendChild(nameInput);
 
-    const portfolioGroup = createElement("div", { className: FORM_GROUP });
-    const portfolioLabelModal = createElement("label", { className: "label", text: "Portfolio" }) as HTMLLabelElement;
+    const portfolioGroup = createElement("div", { className: rowClass });
+    const portfolioLabelModal = createElement("label", { className: labelClass, text: "Portfolio" }) as HTMLLabelElement;
     portfolioLabelModal.htmlFor = "modal-project-portfolio";
     const portfolioSelectModal = createElement("select") as HTMLSelectElement;
     portfolioSelectModal.id = "modal-project-portfolio";
     portfolioSelectModal.name = "portfolioId";
-    portfolioSelectModal.className = SELECT_BASE;
+    portfolioSelectModal.className = selectClass;
     const emptyOptModal = createElement("option", { text: "Select a portfolio" }) as HTMLOptionElement;
     emptyOptModal.value = "";
     portfolioSelectModal.appendChild(emptyOptModal);
@@ -6317,13 +8233,13 @@ function renderProjectsSection(): HTMLElement {
     portfolioGroup.appendChild(portfolioLabelModal);
     portfolioGroup.appendChild(portfolioSelectModal);
 
-    const typeGroup = createElement("div", { className: FORM_GROUP });
-    const typeLabel = createElement("label", { className: "label", text: "Project type" }) as HTMLLabelElement;
+    const typeGroup = createElement("div", { className: rowClass });
+    const typeLabel = createElement("label", { className: labelClass, text: "Project type" }) as HTMLLabelElement;
     typeLabel.htmlFor = "modal-project-type";
     const typeSelect = createElement("select") as HTMLSelectElement;
     typeSelect.id = "modal-project-type";
     typeSelect.name = "projectType";
-    typeSelect.className = SELECT_BASE;
+    typeSelect.className = selectClass;
     const types: ProjectType[] = [
       "Staff Augmentation",
       "Time & Materials",
@@ -6340,17 +8256,17 @@ function renderProjectsSection(): HTMLElement {
     typeGroup.appendChild(typeLabel);
     typeGroup.appendChild(typeSelect);
 
-    const actions = createElement("div", { className: "flex gap-2 justify-end mt-1" });
-    const submitBtn = createElement("button", {
-      className: BTN_PRIMARY_SM,
-      text: existing ? "Save changes" : "Save project",
-    }) as HTMLButtonElement;
-    submitBtn.type = "submit";
+    const actions = createElement("div", { className: "flex gap-2 justify-end pt-2 border-t border-slate-100" });
     const resetBtn = createElement("button", {
       className: BTN_GHOST_SM,
       text: "Clear",
     }) as HTMLButtonElement;
     resetBtn.type = "button";
+    const submitBtn = createElement("button", {
+      className: BTN_PRIMARY_SM,
+      text: existing ? "Save changes" : "Save project",
+    }) as HTMLButtonElement;
+    submitBtn.type = "submit";
     actions.appendChild(submitBtn);
     actions.appendChild(resetBtn);
 
@@ -6426,6 +8342,10 @@ function renderProjectsSection(): HTMLElement {
             description: null,
             sowEndDate: null,
             funding: null,
+            sowLink: null,
+            hubspotDeal: null,
+            netsuiteProjectCode: null,
+            currentSowAmount: null,
             techStack: null,
             methodology: null,
             scopeTimeline: null,
@@ -6440,7 +8360,7 @@ function renderProjectsSection(): HTMLElement {
           const { data, error } = await supabase
             .from("projects")
             .insert({ name, type, portfolio_id: portfolioId })
-            .select("id, name, type, portfolio_id, description, sow_end_date, funding")
+            .select("id, name, type, portfolio_id, sow_end_date, funding, sow_link, hubspot_deal, netsuite_project_code, current_sow_amount")
             .single();
           if (error || !data) {
             alert(`Error creating project: ${error?.message ?? "Unknown error"}`);
@@ -6451,9 +8371,12 @@ function renderProjectsSection(): HTMLElement {
             name: string;
             type: ProjectType;
             portfolio_id: number;
-            description?: string | null;
             sow_end_date?: string | null;
             funding?: string | null;
+            sow_link?: string | null;
+            hubspot_deal?: string | null;
+            netsuite_project_code?: string | null;
+            current_sow_amount?: number | null;
           };
           const fundingVal = row.funding === "CAPEX" || row.funding === "OPEX" || row.funding === "CAPEX - OPEX" ? row.funding : null;
           projects.push({
@@ -6461,9 +8384,12 @@ function renderProjectsSection(): HTMLElement {
             name: row.name,
             type: row.type,
             portfolioId: row.portfolio_id,
-            description: row.description ?? null,
             sowEndDate: (row.sow_end_date ?? null) as string | null,
             funding: fundingVal as FundingType | null,
+            sowLink: row.sow_link ?? null,
+            hubspotDeal: row.hubspot_deal ?? null,
+            netsuiteProjectCode: row.netsuite_project_code ?? null,
+            currentSowAmount: row.current_sow_amount != null ? Number(row.current_sow_amount) : null,
             techStack: null,
             methodology: null,
             scopeTimeline: null,
@@ -6489,13 +8415,13 @@ function renderProjectsSection(): HTMLElement {
   }
 
   const controlsRow = createElement("div", {
-    className: "mt-3 mb-1.5 flex gap-2",
+    className: "mt-1.5 mb-1.5 flex gap-2",
   });
   const searchInput = createElement("input") as HTMLInputElement;
   searchInput.id = "projects-search";
   searchInput.name = "search";
   searchInput.type = "search";
-  searchInput.placeholder = "Search by name or portfolio";
+  searchInput.placeholder = "";
   searchInput.className = "input input-bordered input-sm flex-1";
   searchInput.autocomplete = "off";
   controlsRow.appendChild(searchInput);
@@ -6507,29 +8433,50 @@ function renderProjectsSection(): HTMLElement {
     openProjectModal();
   }, true);
 
-  const tableWrapper = createElement("div", { className: "mt-2 overflow-visible rounded-none border border-base-200 bg-base-100" });
-  const tableScroll = createElement("div", { className: "w-full overflow-x-hidden overflow-y-visible" });
+  let projectsPage = 0;
+  const PROJECTS_PAGE_SIZE_LOCAL = PROJECTS_PAGE_SIZE;
+  let projectsSortKey: "name" | "portfolio" | "type" = "name";
+  let projectsSortDir: "asc" | "desc" = "asc";
+
+  const tableWrapper = createElement("div", {
+    className: "mt-1.5 overflow-x-auto rounded-box border border-slate-200 bg-white",
+  });
   const table = document.createElement("table");
-  table.className = TABLE_BASE;
+  table.className = "table table-xs table-zebra";
 
   const thead = document.createElement("thead");
-  thead.className = THEAD_BASE;
   const headerRow = document.createElement("tr");
-  ["Name", "Portfolio", "Type"].forEach((label) => {
+  const sortableCols: { key: "name" | "portfolio" | "type"; label: string }[] = [
+    { key: "name", label: "Name" },
+    { key: "portfolio", label: "Portfolio" },
+    { key: "type", label: "Type" },
+  ];
+  sortableCols.forEach(({ key, label }) => {
     const th = document.createElement("th");
-    th.textContent = label;
-    th.className = TH_BASE;
+    th.className =
+      "bg-slate-50 text-slate-500 font-normal border-slate-200 py-2 text-xs cursor-pointer select-none hover:bg-slate-100";
+    const wrap = document.createElement("span");
+    wrap.className = "inline-flex items-center gap-1.5";
+    wrap.textContent = label;
+    const iconWrap = document.createElement("span");
+    iconWrap.className = "inline-flex flex-col justify-center";
+    iconWrap.appendChild(makeTableSortIcon(projectsSortKey === key, projectsSortDir));
+    wrap.appendChild(iconWrap);
+    th.appendChild(wrap);
+    th.addEventListener("click", () => {
+      projectsSortKey = key;
+      projectsSortDir =
+        projectsSortKey === key && projectsSortDir === "asc" ? "desc" : "asc";
+      projectsPage = 0;
+      renderProjectRows();
+    });
     headerRow.appendChild(th);
   });
-  const actionsHeader = document.createElement("th");
-  actionsHeader.className = TH_BASE + " text-right whitespace-nowrap w-14";
-  const gearBtn = createElement("button", {
-    className: BTN_CIRCLE_GHOST,
-    text: "⚙",
-  }) as HTMLButtonElement;
-  gearBtn.type = "button";
-  actionsHeader.appendChild(gearBtn);
-  headerRow.appendChild(actionsHeader);
+  const actionsTh = document.createElement("th");
+  actionsTh.className =
+    "bg-slate-50 text-slate-500 font-normal border-slate-200 py-2 text-xs text-center w-px whitespace-nowrap";
+  actionsTh.textContent = "Actions";
+  headerRow.appendChild(actionsTh);
   thead.appendChild(headerRow);
   table.appendChild(thead);
 
@@ -6548,66 +8495,103 @@ function renderProjectsSection(): HTMLElement {
       );
     });
 
-    if (filtered.length === 0) {
+    const sorted = [...filtered].sort((a, b) => {
+      const getVal = (p: Project) => {
+        if (projectsSortKey === "name") return p.name.toLowerCase();
+        if (projectsSortKey === "type") return p.type.toLowerCase();
+        const port = portfolios.find((x) => x.id === p.portfolioId);
+        return (port ? `${port.name} - ${port.client}` : "").toLowerCase();
+      };
+      const va = getVal(a);
+      const vb = getVal(b);
+      if (va < vb) return projectsSortDir === "asc" ? -1 : 1;
+      if (va > vb) return projectsSortDir === "asc" ? 1 : -1;
+      return 0;
+    });
+
+    const total = sorted.length;
+    const maxPage = Math.max(1, Math.ceil(total / PROJECTS_PAGE_SIZE_LOCAL));
+    if (projectsPage >= maxPage) projectsPage = Math.max(0, maxPage - 1);
+    const startIndex = projectsPage * PROJECTS_PAGE_SIZE_LOCAL;
+    const pageItems = sorted.slice(startIndex, startIndex + PROJECTS_PAGE_SIZE_LOCAL);
+
+    if (pageItems.length === 0) {
       const emptyRow = document.createElement("tr");
       const td = document.createElement("td");
       td.colSpan = 4;
       td.textContent = "No projects match your search.";
-      td.className = TD_BASE + " my-2 text-sm text-slate-500";
+      td.className = "text-xs text-slate-500 py-1.5";
       emptyRow.appendChild(td);
       tbody.appendChild(emptyRow);
       return;
     }
 
-    filtered.forEach((project) => {
+    pageItems.forEach((project) => {
       const row = document.createElement("tr");
-      row.className = TR_BODY_BASE;
+      row.className = "border-slate-100";
+
+      const cellClass = "text-xs text-slate-600 py-1.5";
 
       const nameTd = document.createElement("td");
-      nameTd.className = TD_BASE;
+      nameTd.className = cellClass;
       nameTd.textContent = project.name;
       row.appendChild(nameTd);
 
       const portfolioTd = document.createElement("td");
-      portfolioTd.className = TD_BASE;
+      portfolioTd.className = cellClass;
       const portfolio = portfolios.find((p) => p.id === project.portfolioId);
       portfolioTd.textContent = portfolio ? `${portfolio.name} - ${portfolio.client}` : "—";
       row.appendChild(portfolioTd);
 
       const typeTd = document.createElement("td");
-      typeTd.className = TD_BASE;
+      typeTd.className = cellClass;
       typeTd.textContent = project.type;
       row.appendChild(typeTd);
 
       const actionsTd = document.createElement("td");
-      actionsTd.className = TD_BASE + " text-right whitespace-nowrap";
+      actionsTd.className = "py-1.5 text-center whitespace-nowrap";
 
-      const menuWrapper = createElement("div", { className: "relative inline-block" });
-      const menuTrigger = createElement("button", {
-        className: BTN_CIRCLE_GHOST,
-        text: "⋮",
-      }) as HTMLButtonElement;
-      menuTrigger.type = "button";
+      const actionsWrap = createElement("div", {
+        className: "flex items-center justify-center gap-2",
+      });
 
-      const menu = createElement("div", { className:
-        "absolute right-0 bottom-full min-w-[120px] rounded-none bg-base-100 border border-base-300 py-1 hidden z-10 actions-menu", });
-      const editAction = createElement("button", {
-        className: "btn btn-ghost btn-sm w-full justify-start text-[0.78rem] text-slate-600 hover:bg-base-200",
-        text: "Edit",
-      }) as HTMLButtonElement;
-      const deleteAction = createElement("button", {
-        className: "w-full py-1.5 px-3 border-none bg-transparent text-left text-[0.78rem] text-red-700 cursor-pointer hover:bg-red-50",
-        text: "Delete",
-      }) as HTMLButtonElement;
-
-      editAction.type = "button";
-      deleteAction.type = "button";
-
-      editAction.addEventListener("click", () => {
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className =
+        "btn btn-ghost btn-xs btn-square min-h-0 h-7 w-7 p-0 text-slate-500 hover:text-slate-700 hover:bg-slate-100 border-0";
+      editBtn.setAttribute("aria-label", "Edit project");
+      const editSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      editSvg.setAttribute("class", "w-4 h-4");
+      editSvg.setAttribute("viewBox", "0 0 24 24");
+      editSvg.setAttribute("fill", "none");
+      editSvg.setAttribute("stroke", "currentColor");
+      editSvg.setAttribute("stroke-width", "2");
+      editSvg.setAttribute("stroke-linecap", "round");
+      editSvg.setAttribute("stroke-linejoin", "round");
+      editSvg.innerHTML =
+        "<path d=\"M12 20h9\"/><path d=\"M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z\"/>";
+      editBtn.appendChild(editSvg);
+      editBtn.addEventListener("click", () => {
         openProjectModal(project);
       });
 
-      deleteAction.addEventListener("click", async () => {
+      const deleteBtn = document.createElement("button");
+      deleteBtn.type = "button";
+      deleteBtn.className =
+        "btn btn-ghost btn-xs btn-square min-h-0 h-7 w-7 p-0 text-slate-500 hover:text-slate-700 hover:bg-slate-100 border-0";
+      deleteBtn.setAttribute("aria-label", "Delete");
+      const trashSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      trashSvg.setAttribute("class", "w-4 h-4");
+      trashSvg.setAttribute("viewBox", "0 0 24 24");
+      trashSvg.setAttribute("fill", "none");
+      trashSvg.setAttribute("stroke", "currentColor");
+      trashSvg.setAttribute("stroke-width", "2");
+      trashSvg.setAttribute("stroke-linecap", "round");
+      trashSvg.setAttribute("stroke-linejoin", "round");
+      trashSvg.innerHTML =
+        "<polyline points=\"3 6 5 6 21 6\"/><path d=\"M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2\"/><line x1=\"10\" y1=\"11\" x2=\"10\" y2=\"17\"/><line x1=\"14\" y1=\"11\" x2=\"14\" y2=\"17\"/>";
+      deleteBtn.appendChild(trashSvg);
+      deleteBtn.addEventListener("click", async () => {
         const confirmed = await openConfirmModal({
           title: "Delete project?",
           message: "Are you sure you want to delete this project? This cannot be undone.",
@@ -6626,31 +8610,9 @@ function renderProjectsSection(): HTMLElement {
         render();
       });
 
-      menu.appendChild(editAction);
-      menu.appendChild(deleteAction);
-
-      menuTrigger.addEventListener("click", (event) => {
-        event.stopPropagation();
-        const willOpen = !menu.classList.contains("visible");
-        document
-          .querySelectorAll<HTMLElement>(".actions-menu.visible")
-          .forEach((m) => {
-            m.classList.add("hidden");
-            m.classList.remove("visible", "flex", "flex-col", "items-stretch");
-          });
-        if (willOpen) {
-          menu.classList.remove("hidden");
-          menu.classList.add("visible", "flex", "flex-col", "items-stretch");
-        }
-      });
-
-      menu.addEventListener("click", (event) => {
-        event.stopPropagation();
-      });
-
-      menuWrapper.appendChild(menuTrigger);
-      menuWrapper.appendChild(menu);
-      actionsTd.appendChild(menuWrapper);
+      actionsWrap.appendChild(editBtn);
+      actionsWrap.appendChild(deleteBtn);
+      actionsTd.appendChild(actionsWrap);
       row.appendChild(actionsTd);
 
       tbody.appendChild(row);
@@ -6664,9 +8626,81 @@ function renderProjectsSection(): HTMLElement {
   });
 
   table.appendChild(tbody);
-  tableScroll.appendChild(table);
-  tableWrapper.appendChild(tableScroll);
+  tableWrapper.appendChild(table);
   section.appendChild(tableWrapper);
+
+  const pager = createElement("div", {
+    className: "flex items-center justify-between gap-2 mt-2 text-xs text-slate-500 flex-wrap",
+  });
+  const pagerInfo = createElement("span", { text: "" });
+  const pagerBtns = createElement("div", { className: "flex items-center gap-1" });
+  const prevBtn = createElement("button", {
+    type: "button",
+    className:
+      "btn btn-ghost btn-sm btn-square rounded-md border border-slate-200 text-slate-500 hover:bg-slate-100 hover:border-slate-300 disabled:opacity-40 transition-colors",
+    text: "‹",
+  }) as HTMLButtonElement;
+  const nextBtn = createElement("button", {
+    type: "button",
+    className:
+      "btn btn-ghost btn-sm btn-square rounded-md border border-slate-200 text-slate-500 hover:bg-slate-100 hover:border-slate-300 disabled:opacity-40 transition-colors",
+    text: "›",
+  }) as HTMLButtonElement;
+
+  function updatePager() {
+    const query = searchInput.value.trim().toLowerCase();
+    const filtered = projects.filter((project) => {
+      if (!query) return true;
+      const portfolio = portfolios.find((p) => p.id === project.portfolioId);
+      const portfolioLabel = portfolio ? `${portfolio.name} - ${portfolio.client}` : "";
+      return (
+        project.name.toLowerCase().includes(query) ||
+        portfolioLabel.toLowerCase().includes(query)
+      );
+    });
+    const total = filtered.length;
+    const maxPage = Math.max(1, Math.ceil(total / PROJECTS_PAGE_SIZE_LOCAL));
+    if (projectsPage >= maxPage) projectsPage = Math.max(0, maxPage - 1);
+    const start = total === 0 ? 0 : projectsPage * PROJECTS_PAGE_SIZE_LOCAL + 1;
+    const end =
+      total === 0 ? 0 : Math.min((projectsPage + 1) * PROJECTS_PAGE_SIZE_LOCAL, total);
+    pagerInfo.textContent =
+      total === 0 ? "Showing 0 of 0" : `Showing ${start}-${end} of ${total}`;
+    prevBtn.disabled = projectsPage <= 0;
+    nextBtn.disabled = projectsPage >= maxPage - 1 || maxPage <= 1;
+  }
+
+  prevBtn.addEventListener("click", () => {
+    if (projectsPage <= 0) return;
+    projectsPage -= 1;
+    renderProjectRows();
+    updatePager();
+  });
+  nextBtn.addEventListener("click", () => {
+    const query = searchInput.value.trim().toLowerCase();
+    const filtered = projects.filter((project) => {
+      if (!query) return true;
+      const portfolio = portfolios.find((p) => p.id === project.portfolioId);
+      const portfolioLabel = portfolio ? `${portfolio.name} - ${portfolio.client}` : "";
+      return (
+        project.name.toLowerCase().includes(query) ||
+        portfolioLabel.toLowerCase().includes(query)
+      );
+    });
+    const total = filtered.length;
+    const maxPage = Math.max(1, Math.ceil(total / PROJECTS_PAGE_SIZE_LOCAL));
+    if (projectsPage >= maxPage - 1) return;
+    projectsPage += 1;
+    renderProjectRows();
+    updatePager();
+  });
+
+  pagerBtns.appendChild(prevBtn);
+  pagerBtns.appendChild(nextBtn);
+  pager.appendChild(pagerInfo);
+  pager.appendChild(pagerBtns);
+  section.appendChild(pager);
+  updatePager();
 
   return section;
 }
