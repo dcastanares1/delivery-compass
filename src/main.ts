@@ -68,6 +68,18 @@ interface ForecastEntry {
   cost: number;
 }
 
+/** Logged PTO per project (Supabase table `project_pto_logs` when configured). */
+interface ProjectPtoLogEntry {
+  id: number;
+  projectId: number;
+  projectTeamMemberId: number;
+  employeeName: string;
+  mercerRole: string;
+  dateYmd: string;
+  revenueImpact: boolean;
+  loggedAt: string;
+}
+
 interface ProjectStakeholder {
   id: number;
   projectId: number;
@@ -157,6 +169,8 @@ let resourcesSortDir: "asc" | "desc" = "asc";
 let portfolioProjectsSortKey: "name" | "funding" | "revenue" | "cost" | "margin" | "roi" | "sow" | "sowEndDate" = "name";
 let portfolioProjectsSortDir: "asc" | "desc" = "asc";
 const PROJECTS_PAGE_SIZE = 10;
+let projectPtoLogs: ProjectPtoLogEntry[] = [];
+let nextProjectPtoLogId = 1;
 
 let dashboardPortfoliosSortKey: "name" | "client" | "revenue" | "cost" | "margin" | "roi" | "projects" = "revenue";
 let dashboardPortfoliosSortDir: "asc" | "desc" = "desc";
@@ -293,6 +307,198 @@ function formatCurrency(n: number): string {
   return "$" + formatter.format(Number(n));
 }
 
+/** Parse a currency-style or plain numeric string (e.g. "$1,234.56" or "100") for form submit. */
+function parseCurrencyInputToNumber(s: string): number {
+  const cleaned = String(s).replace(/[$,\s]/g, "").trim();
+  if (cleaned === "") return 0;
+  const n = parseFloat(cleaned);
+  return Number.isFinite(n) ? n : 0;
+}
+
+/**
+ * Working hours per month for revenue/cost forecast: 8h × weekdays, excluding fixed holidays.
+ * Jan 2026 has 22 Mon–Fri calendar days (22×8 = 176); we exclude New Year’s Day when it is a weekday → 21×8 = 168.
+ * Dec 25 is excluded the same way when it falls on a weekday.
+ */
+/** True if the member's assignment overlaps the calendar month YYYY-MM (same rules as forecast). */
+function isTeamMemberActiveInMonth(member: ProjectTeamMember, monthStr: string): boolean {
+  const start = member.assignmentStartDate?.slice(0, 7) ?? null;
+  const end = member.assignmentEndDate?.slice(0, 7) ?? null;
+  if (!start && !end) return true;
+  if (start && monthStr < start) return false;
+  if (end && monthStr > end) return false;
+  return true;
+}
+
+/** Local calendar date as YYYY-MM-DD (for assignment bounds vs “today”). */
+function getTodayYMDLocal(): string {
+  const d = new Date();
+  const y = d.getFullYear();
+  const mo = String(d.getMonth() + 1).padStart(2, "0");
+  const da = String(d.getDate()).padStart(2, "0");
+  return `${y}-${mo}-${da}`;
+}
+
+/** Inclusive YYYY-MM-DD list from `fromYmd` through `toYmd` (local calendar). Empty if invalid or from > to. */
+function enumerateDaysYmdInclusive(fromYmd: string, toYmd: string): string[] {
+  if (!fromYmd || !toYmd || fromYmd > toYmd) return [];
+  const partsF = fromYmd.split("-").map(Number);
+  const partsT = toYmd.split("-").map(Number);
+  if (partsF.length !== 3 || partsT.length !== 3) return [];
+  const cur = new Date(partsF[0], partsF[1] - 1, partsF[2]);
+  const end = new Date(partsT[0], partsT[1] - 1, partsT[2]);
+  if (Number.isNaN(cur.getTime()) || Number.isNaN(end.getTime())) return [];
+  const out: string[] = [];
+  for (let d = new Date(cur.getTime()); d <= end; d.setDate(d.getDate() + 1)) {
+    const y = d.getFullYear();
+    const mo = String(d.getMonth() + 1).padStart(2, "0");
+    const da = String(d.getDate()).padStart(2, "0");
+    out.push(`${y}-${mo}-${da}`);
+  }
+  return out;
+}
+
+/** Local calendar: Mon–Fri only (getDay 1–5). */
+function isWeekdayYmd(dateYmd: string): boolean {
+  const parts = dateYmd.split("-").map(Number);
+  if (parts.length !== 3) return false;
+  const d = new Date(parts[0], parts[1] - 1, parts[2]);
+  if (Number.isNaN(d.getTime())) return false;
+  const dow = d.getDay();
+  return dow >= 1 && dow <= 5;
+}
+
+function filterWeekdaysYmd(ymdList: string[]): string[] {
+  return ymdList.filter(isWeekdayYmd);
+}
+
+/** At most one PTO per project team member per calendar day. */
+function hasPtoForMemberOnDay(projectId: number, projectTeamMemberId: number, dateYmd: string): boolean {
+  return projectPtoLogs.some(
+    (e) => e.projectId === projectId && e.projectTeamMemberId === projectTeamMemberId && e.dateYmd === dateYmd,
+  );
+}
+
+function getForecastWorkingHoursForMonth(monthStr: string): number {
+  const parts = monthStr.trim().split("-");
+  const year = Number(parts[0]);
+  const monthNum = Number(parts[1]);
+  if (!Number.isFinite(year) || !Number.isFinite(monthNum) || monthNum < 1 || monthNum > 12) {
+    return 0;
+  }
+  const monthIndex = monthNum - 1;
+  const lastDay = new Date(year, monthIndex + 1, 0).getDate();
+  let weekdays = 0;
+  for (let day = 1; day <= lastDay; day++) {
+    const dow = new Date(year, monthIndex, day).getDay();
+    if (dow < 1 || dow > 5) continue;
+    if (monthNum === 1 && day === 1) continue;
+    if (monthNum === 12 && day === 25) continue;
+    weekdays++;
+  }
+  return 8 * weekdays;
+}
+
+/** One logged PTO day maps to this many nominal work hours before allocation scaling (forecast Rev/Cost). */
+const PTO_DAY_FULL_TIME_HOURS = 8;
+
+/** True if YYYY-MM-DD falls within the member’s assignment dates (inclusive), if set. */
+function isDateYmdInAssignmentBounds(member: ProjectTeamMember, dateYmd: string): boolean {
+  const start = member.assignmentStartDate;
+  const end = member.assignmentEndDate;
+  if (start && dateYmd < start) return false;
+  if (end && dateYmd > end) return false;
+  return true;
+}
+
+/** Stable `<select>` value for Log PTO (one option per name+role on the project). */
+function encodePtoEmployeePickerValue(employeeName: string, mercerRole: string): string {
+  return encodeURIComponent(JSON.stringify({ n: employeeName.trim(), r: mercerRole.trim() }));
+}
+
+function decodePtoEmployeePickerValue(value: string): { n: string; r: string } | null {
+  try {
+    const raw = decodeURIComponent(value);
+    const o = JSON.parse(raw) as { n?: unknown; r?: unknown };
+    if (typeof o.n !== "string" || typeof o.r !== "string") return null;
+    return { n: o.n, r: o.r };
+  } catch {
+    return null;
+  }
+}
+
+/** Inclusive span length (days) of assignment for tie-breaking when several rows match the same day. Open ends count as a large window. */
+function assignmentSpanDaysForPtoTieBreak(m: ProjectTeamMember): number {
+  const s = m.assignmentStartDate?.slice(0, 10) ?? null;
+  const e = m.assignmentEndDate?.slice(0, 10) ?? null;
+  if (s && e) {
+    const t0 = new Date(s + "T12:00:00").getTime();
+    const t1 = new Date(e + "T12:00:00").getTime();
+    if (!Number.isNaN(t0) && !Number.isNaN(t1) && t1 >= t0) {
+      return Math.floor((t1 - t0) / (24 * 3600 * 1000)) + 1;
+    }
+  }
+  return 365 * 50;
+}
+
+/**
+ * Which `project_team_members` row applies for this person on this calendar day (by assignment bounds).
+ * If several rows match (overlap), picks the narrowest assignment window, then lowest id.
+ */
+function resolveProjectTeamMemberForPtoDay(
+  projectId: number,
+  employeeName: string,
+  mercerRole: string,
+  dateYmd: string,
+  projectMembers: ProjectTeamMember[],
+): ProjectTeamMember | null {
+  const n = employeeName.trim();
+  const r = mercerRole.trim();
+  const candidates = projectMembers.filter(
+    (m) =>
+      m.projectId === projectId &&
+      (m.employeeName ?? "").trim() === n &&
+      (m.mercerRole ?? "").trim() === r &&
+      isDateYmdInAssignmentBounds(m, dateYmd),
+  );
+  if (candidates.length === 0) return null;
+  if (candidates.length === 1) return candidates[0]!;
+  const sorted = [...candidates].sort((a, b) => {
+    const da = assignmentSpanDaysForPtoTieBreak(a);
+    const db = assignmentSpanDaysForPtoTieBreak(b);
+    if (da !== db) return da - db;
+    return a.id - b.id;
+  });
+  return sorted[0]!;
+}
+
+/**
+ * Dollar amounts to subtract from monthly forecast for this assignment: each PTO weekday uses
+ * {@link PTO_DAY_FULL_TIME_HOURS}h × allocation — SOW % × rate for rev (only if revenue impacted),
+ * team % × cost for cost (always).
+ * Uses the team-member row tied to the PTO log (`project_team_member_id`); no per-day assignment
+ * filter so historical rows (rate/allocation) stay consistent with stored IDs.
+ */
+function getProjectPtoForecastDeductions(member: ProjectTeamMember, monthStr: string): { rev: number; cost: number } {
+  let revDed = 0;
+  let costDed = 0;
+  const sowPct = member.sowAllocationPct / 100;
+  const teamPct = member.teamAllocationPct / 100;
+  const mid = Number(member.id);
+  const pid = Number(member.projectId);
+  for (const e of projectPtoLogs) {
+    if (Number(e.projectId) !== pid || Number(e.projectTeamMemberId) !== mid) continue;
+    if (e.dateYmd.slice(0, 7) !== monthStr) continue;
+    const ptoRevHours = PTO_DAY_FULL_TIME_HOURS * sowPct;
+    const ptoCostHours = PTO_DAY_FULL_TIME_HOURS * teamPct;
+    costDed += ptoCostHours * member.cost;
+    if (e.revenueImpact) {
+      revDed += ptoRevHours * member.rate;
+    }
+  }
+  return { rev: revDed, cost: costDed };
+}
+
 function createElement<K extends keyof HTMLElementTagNameMap>(
   tag: K,
   options: { className?: string; text?: string } = {},
@@ -303,18 +509,19 @@ function createElement<K extends keyof HTMLElementTagNameMap>(
   return el;
 }
 
-/** Modal overlay (Tailwind + DaisyUI only). */
-function createModalOverlay(): HTMLDivElement {
+/** Modal overlay z-index: 0 = base, 1 = above base (e.g. PTO Report), 2 = above level 1 (e.g. confirm on Report). */
+function createModalOverlay(level: 0 | 1 | 2 = 0): HTMLDivElement {
   const overlay = document.createElement("div");
-  overlay.className = "fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-black/50";
+  const z = level === 2 ? "z-[10001]" : level === 1 ? "z-[10000]" : "z-[9999]";
+  overlay.className = "fixed inset-0 flex items-center justify-center p-4 bg-black/50 " + z;
   return overlay;
 }
 
 /** Modal box (content panel) - Tailwind + DaisyUI only. */
-function createModalBox(extraClass = ""): HTMLDivElement {
+function createModalBox(extraClass = "", maxWidthClass = "max-w-md"): HTMLDivElement {
   const modal = document.createElement("div");
   modal.className =
-    "relative z-10 w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-xl " + extraClass;
+    `relative z-10 w-full ${maxWidthClass} rounded-xl border border-slate-200 bg-white p-6 shadow-xl ${extraClass}`.trim();
   return modal;
 }
 
@@ -344,10 +551,12 @@ function openConfirmModal(options: {
   message: string;
   confirmLabel?: string;
   danger?: boolean;
+  /** When true, overlay stacks above PTO Report (z above level 1). */
+  stacked?: boolean;
 }): Promise<boolean> {
-  const { title, message, confirmLabel = "Confirm", danger = true } = options;
+  const { title, message, confirmLabel = "Confirm", danger = true, stacked = false } = options;
   return new Promise((resolve) => {
-    const overlay = createModalOverlay();
+    const overlay = createModalOverlay(stacked ? 2 : 0);
     const modal = createModalBox(danger ? "border-2 border-error/30" : "");
     modal.addEventListener("click", (e) => e.stopPropagation());
     const header = createElement("div", {
@@ -405,6 +614,138 @@ function openConfirmModal(options: {
 
     document.body.appendChild(overlay);
     cancelBtn.focus();
+  });
+}
+
+/** Yes / No question; resolves `true` for Yes, `false` for No or dismiss. */
+function openYesNoModal(options: {
+  title: string;
+  message: string;
+  yesLabel?: string;
+  noLabel?: string;
+  stacked?: boolean;
+}): Promise<boolean> {
+  const { title, message, yesLabel = "Yes", noLabel = "No", stacked = false } = options;
+  return new Promise((resolve) => {
+    const overlay = createModalOverlay(stacked ? 1 : 0);
+    const modal = createModalBox("border-0");
+    modal.addEventListener("click", (e) => e.stopPropagation());
+    const header = createElement("div", {
+      className: "flex items-center justify-between gap-3 border-b border-slate-100 pb-3 mb-3",
+    });
+    const titleEl = createElement("h3", {
+      className: "m-0 text-[0.85rem] font-semibold text-slate-800",
+      text: title,
+    });
+    const closeBtn = createElement("button", {
+      className: BTN_MODAL_CLOSE,
+      text: "×",
+    }) as HTMLButtonElement;
+    closeBtn.type = "button";
+    header.appendChild(titleEl);
+    header.appendChild(closeBtn);
+    modal.appendChild(header);
+    const body = createElement("div", { className: "mb-1" });
+    body.appendChild(
+      createElement("p", {
+        className: "m-0 text-xs text-slate-500",
+        text: message,
+      }),
+    );
+    const actions = createElement("div", {
+      className: "flex gap-2 justify-end pt-3 border-t border-slate-100 mt-4",
+    });
+    const noBtn = createElement("button", {
+      className: BTN_OUTLINE_SM + " min-h-8",
+      text: noLabel,
+    }) as HTMLButtonElement;
+    noBtn.type = "button";
+    const yesBtn = createElement("button", {
+      className: BTN_PRIMARY_SM + " min-h-8",
+      text: yesLabel,
+    }) as HTMLButtonElement;
+    yesBtn.type = "button";
+    actions.appendChild(noBtn);
+    actions.appendChild(yesBtn);
+    body.appendChild(actions);
+    modal.appendChild(body);
+    overlay.appendChild(modal);
+
+    function closeModal(result: boolean) {
+      overlay.remove();
+      resolve(result);
+    }
+    overlay.addEventListener("click", (e) => {
+      if (e.target === overlay) closeModal(false);
+    });
+    closeBtn.addEventListener("click", () => closeModal(false));
+    noBtn.addEventListener("click", () => closeModal(false));
+    yesBtn.addEventListener("click", () => closeModal(true));
+
+    document.body.appendChild(overlay);
+    noBtn.focus();
+  });
+}
+
+/** Single-action message modal (same look as other dialogs; use instead of `alert`). */
+function openInfoModal(options: {
+  title: string;
+  message: string;
+  okLabel?: string;
+  stacked?: boolean;
+}): Promise<void> {
+  const { title, message, okLabel = "OK", stacked = false } = options;
+  return new Promise((resolve) => {
+    const overlay = createModalOverlay(stacked ? 1 : 0);
+    const modal = createModalBox("border-0");
+    modal.addEventListener("click", (e) => e.stopPropagation());
+    const header = createElement("div", {
+      className: "flex items-center justify-between gap-3 border-b border-slate-100 pb-3 mb-3",
+    });
+    const titleEl = createElement("h3", {
+      className: "m-0 text-[0.85rem] font-semibold text-slate-800",
+      text: title,
+    });
+    const closeBtn = createElement("button", {
+      className: BTN_MODAL_CLOSE,
+      text: "×",
+    }) as HTMLButtonElement;
+    closeBtn.type = "button";
+    header.appendChild(titleEl);
+    header.appendChild(closeBtn);
+    modal.appendChild(header);
+    const body = createElement("div", { className: "mb-1" });
+    body.appendChild(
+      createElement("p", {
+        className: "m-0 text-xs text-slate-500 leading-relaxed",
+        text: message,
+      }),
+    );
+    const actions = createElement("div", {
+      className: "flex gap-2 justify-end pt-3 border-t border-slate-100 mt-4",
+    });
+    const okBtn = createElement("button", {
+      className: BTN_PRIMARY_SM + " min-h-8",
+      text: okLabel,
+    }) as HTMLButtonElement;
+    okBtn.type = "button";
+    actions.appendChild(okBtn);
+    body.appendChild(actions);
+    modal.appendChild(body);
+    overlay.appendChild(modal);
+
+    function closeModal(): void {
+      overlay.remove();
+      resolve();
+    }
+    overlay.addEventListener("click", (e) => {
+      if (e.target === overlay) closeModal();
+    });
+    closeBtn.addEventListener("click", closeModal);
+    okBtn.addEventListener("click", closeModal);
+
+    document.body.appendChild(overlay);
+    okBtn.focus();
   });
 }
 
@@ -617,6 +958,43 @@ async function hydrateFromSupabase() {
     // Table may not exist yet
   }
 
+  projectPtoLogs = [];
+  nextProjectPtoLogId = 1;
+  try {
+    const { data: ptoRows, error: ptoError } = await supabase
+      .from("project_pto_logs")
+      .select(
+        "id, project_id, project_team_member_id, employee_name, mercer_role, pto_date, revenue_impact, logged_at",
+      )
+      .order("id", { ascending: true });
+    if (!ptoError && ptoRows && Array.isArray(ptoRows)) {
+      type PtoRow = {
+        id: number;
+        project_id: number;
+        project_team_member_id: number;
+        employee_name: string | null;
+        mercer_role: string | null;
+        pto_date: string;
+        revenue_impact: boolean | null;
+        logged_at: string | null;
+      };
+      projectPtoLogs = (ptoRows as PtoRow[]).map((row) => ({
+        id: Number(row.id),
+        projectId: Number(row.project_id),
+        projectTeamMemberId: Number(row.project_team_member_id),
+        employeeName: row.employee_name ?? "",
+        mercerRole: row.mercer_role ?? "",
+        dateYmd: String(row.pto_date).slice(0, 10),
+        revenueImpact: row.revenue_impact === true || row.revenue_impact === "t" || String(row.revenue_impact) === "true",
+        loggedAt: row.logged_at ?? new Date().toISOString(),
+      }));
+      nextProjectPtoLogId = projectPtoLogs.reduce((m, r) => Math.max(m, r.id), 0) + 1;
+    }
+  } catch {
+    projectPtoLogs = [];
+    nextProjectPtoLogId = 1;
+  }
+
   portfolioIdCounter = portfolios.reduce((max, p) => Math.max(max, p.id), 0) + 1;
   projectIdCounter = projects.reduce((max, p) => Math.max(max, p.id), 0) + 1;
   teamMemberIdCounter = projectTeamMembers.reduce((max, m) => Math.max(max, m.id), 0) + 1;
@@ -651,34 +1029,25 @@ function renderSidebar(): HTMLElement {
   });
   const svgNS = "http://www.w3.org/2000/svg";
   const logoMark = document.createElementNS(svgNS, "svg");
-  logoMark.setAttribute("viewBox", "0 0 28 28");
+  logoMark.setAttribute("viewBox", "0 0 24 24");
   logoMark.setAttribute("class", "w-6 h-6 shrink-0 text-slate-600");
+  logoMark.setAttribute("fill", "none");
+  logoMark.setAttribute("stroke", "currentColor");
+  logoMark.setAttribute("stroke-width", "2");
+  logoMark.setAttribute("stroke-linecap", "round");
+  logoMark.setAttribute("stroke-linejoin", "round");
   logoMark.setAttribute("aria-hidden", "true");
-  const circle1 = document.createElementNS(svgNS, "circle");
-  circle1.setAttribute("cx", "14");
-  circle1.setAttribute("cy", "14");
-  circle1.setAttribute("r", "13");
-  circle1.setAttribute("fill", "none");
-  circle1.setAttribute("stroke", "currentColor");
-  circle1.setAttribute("stroke-width", "2");
-  const circle2 = document.createElementNS(svgNS, "circle");
-  circle2.setAttribute("cx", "14");
-  circle2.setAttribute("cy", "14");
-  circle2.setAttribute("r", "6");
-  circle2.setAttribute("fill", "none");
-  circle2.setAttribute("stroke", "currentColor");
-  circle2.setAttribute("stroke-width", "2");
-  const path = document.createElementNS(svgNS, "path");
-  path.setAttribute("d", "M14 8 L18 14 L14 20 L10 14 Z");
-  path.setAttribute("fill", "none");
-  path.setAttribute("stroke", "currentColor");
-  path.setAttribute("stroke-width", "2");
-  path.setAttribute("stroke-linecap", "round");
-  path.setAttribute("stroke-linejoin", "round");
-  path.setAttribute("transform", "rotate(35 14 14)");
-  logoMark.appendChild(circle1);
-  logoMark.appendChild(circle2);
-  logoMark.appendChild(path);
+  const compassPath = document.createElementNS(svgNS, "path");
+  compassPath.setAttribute(
+    "d",
+    "m16.24 7.76-1.804 5.411a2 2 0 0 1-1.265 1.265L7.76 16.24l1.804-5.411a2 2 0 0 1 1.265-1.265z",
+  );
+  const compassCircle = document.createElementNS(svgNS, "circle");
+  compassCircle.setAttribute("cx", "12");
+  compassCircle.setAttribute("cy", "12");
+  compassCircle.setAttribute("r", "10");
+  logoMark.appendChild(compassPath);
+  logoMark.appendChild(compassCircle);
   logo.appendChild(logoMark);
   const logoText = createElement("div", {
     className: "text-sm font-bold text-slate-700 tracking-tight leading-none truncate",
@@ -705,31 +1074,61 @@ function renderSidebar(): HTMLElement {
     svg.setAttribute("aria-hidden", "true");
     svg.setAttribute("class", "w-4 h-4 shrink-0 stroke-current fill-none [stroke-width:1.4] stroke-linecap-round stroke-linejoin-round");
     if (kind === "dashboard") {
-      const rects: [string, string, string, string][] = [["2.5", "3", "7", "6"], ["10.5", "3", "7", "4"], ["2.5", "10.5", "7", "6"], ["10.5", "8.5", "7", "8"]];
-      rects.forEach(([x, y, w, h]) => {
-        const r = document.createElementNS(svgNS, "rect");
-        r.setAttribute("x", x);
-        r.setAttribute("y", y);
-        r.setAttribute("width", w);
-        r.setAttribute("height", h);
-        r.setAttribute("rx", "1.4");
-        svg.appendChild(r);
-      });
+      /* Lucide gauge — https://lucide.dev/icons/gauge (ISC) */
+      svg.setAttribute("viewBox", "0 0 24 24");
+      svg.setAttribute(
+        "class",
+        "w-4 h-4 shrink-0 stroke-current fill-none [stroke-width:2] stroke-linecap-round stroke-linejoin-round",
+      );
+      const g1 = document.createElementNS(svgNS, "path");
+      g1.setAttribute("d", "m12 14 4-4");
+      const g2 = document.createElementNS(svgNS, "path");
+      g2.setAttribute("d", "M3.34 19a10 10 0 1 1 17.32 0");
+      svg.appendChild(g1);
+      svg.appendChild(g2);
     } else if (kind === "portfolios") {
-      const p = document.createElementNS(svgNS, "path");
-      p.setAttribute("d", "M3 6.5h4l1.4-2h8.1a1.5 1.5 0 0 1 1.5 1.5v8.5A1.5 1.5 0 0 1 16.5 16H3.5A1.5 1.5 0 0 1 2 14.5V8a1.5 1.5 0 0 1 1-1.5Z");
-      svg.appendChild(p);
+      /* Lucide briefcase-business — https://lucide.dev/icons/briefcase-business (ISC) */
+      svg.setAttribute("viewBox", "0 0 24 24");
+      svg.setAttribute(
+        "class",
+        "w-4 h-4 shrink-0 stroke-current fill-none [stroke-width:2] stroke-linecap-round stroke-linejoin-round",
+      );
+      const bb1 = document.createElementNS(svgNS, "path");
+      bb1.setAttribute("d", "M12 12h.01");
+      const bb2 = document.createElementNS(svgNS, "path");
+      bb2.setAttribute("d", "M16 6V4a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v2");
+      const bb3 = document.createElementNS(svgNS, "path");
+      bb3.setAttribute("d", "M22 13a18.15 18.15 0 0 1-20 0");
+      const bbRect = document.createElementNS(svgNS, "rect");
+      bbRect.setAttribute("width", "20");
+      bbRect.setAttribute("height", "14");
+      bbRect.setAttribute("x", "2");
+      bbRect.setAttribute("y", "6");
+      bbRect.setAttribute("rx", "2");
+      bbRect.setAttribute("fill", "none");
+      svg.appendChild(bb1);
+      svg.appendChild(bb2);
+      svg.appendChild(bb3);
+      svg.appendChild(bbRect);
     } else if (kind === "projects") {
-      const rects: [string, string, string, string][] = [["3", "4", "14", "2"], ["3", "9", "10", "2"], ["3", "14", "7", "2"]];
-      rects.forEach(([x, y, w, h]) => {
-        const r = document.createElementNS(svgNS, "rect");
-        r.setAttribute("x", x);
-        r.setAttribute("y", y);
-        r.setAttribute("width", w);
-        r.setAttribute("height", h);
-        r.setAttribute("rx", "1");
-        svg.appendChild(r);
-      });
+      /* Lucide folder-code — https://lucide.dev/icons/folder-code (ISC) */
+      svg.setAttribute("viewBox", "0 0 24 24");
+      svg.setAttribute(
+        "class",
+        "w-4 h-4 shrink-0 stroke-current fill-none [stroke-width:2] stroke-linecap-round stroke-linejoin-round",
+      );
+      const fc1 = document.createElementNS(svgNS, "path");
+      fc1.setAttribute("d", "M10 10.5 8 13l2 2.5");
+      const fc2 = document.createElementNS(svgNS, "path");
+      fc2.setAttribute("d", "m14 10.5 2 2.5-2 2.5");
+      const fc3 = document.createElementNS(svgNS, "path");
+      fc3.setAttribute(
+        "d",
+        "M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2z",
+      );
+      svg.appendChild(fc1);
+      svg.appendChild(fc2);
+      svg.appendChild(fc3);
     } else if (kind === "resources") {
       const c = document.createElementNS(svgNS, "circle");
       c.setAttribute("cx", "10");
@@ -740,17 +1139,24 @@ function renderSidebar(): HTMLElement {
       svg.appendChild(c);
       svg.appendChild(p);
     } else if (kind === "links") {
-      const circle = document.createElementNS(svgNS, "circle");
-      circle.setAttribute("cx", "7");
-      circle.setAttribute("cy", "7");
-      circle.setAttribute("r", "2.5");
-      const path = document.createElementNS(svgNS, "path");
-      path.setAttribute(
-        "d",
-        "M11 7h2.5A3.5 3.5 0 1 1 11 13h-1m2-6h-1A3.5 3.5 0 1 0 11 13",
+      /* Lucide link-2 — https://lucide.dev/icons/link-2 (ISC) */
+      svg.setAttribute("viewBox", "0 0 24 24");
+      svg.setAttribute(
+        "class",
+        "w-4 h-4 shrink-0 stroke-current fill-none [stroke-width:2] stroke-linecap-round stroke-linejoin-round",
       );
-      svg.appendChild(circle);
-      svg.appendChild(path);
+      const linkP1 = document.createElementNS(svgNS, "path");
+      linkP1.setAttribute("d", "M9 17H7A5 5 0 0 1 7 7h2");
+      const linkP2 = document.createElementNS(svgNS, "path");
+      linkP2.setAttribute("d", "M15 7h2a5 5 0 1 1 0 10h-2");
+      const linkLine = document.createElementNS(svgNS, "line");
+      linkLine.setAttribute("x1", "8");
+      linkLine.setAttribute("x2", "16");
+      linkLine.setAttribute("y1", "12");
+      linkLine.setAttribute("y2", "12");
+      svg.appendChild(linkP1);
+      svg.appendChild(linkP2);
+      svg.appendChild(linkLine);
     }
     span.appendChild(svg);
     return span;
@@ -760,11 +1166,16 @@ function renderSidebar(): HTMLElement {
   menu.className =
     "menu menu-vertical w-full p-0 gap-0.5 rounded-none bg-transparent min-h-0";
 
-  // Dashboard
+  // Dashboard (misma sangría izquierda que filas de portfolio: branch + icono + texto)
   const dashLi = document.createElement("li");
   const dashLink = document.createElement("a");
   dashLink.href = "#";
-  dashLink.className = activeSection === "overview" ? "menu-active" : "";
+  dashLink.className =
+    "flex items-center gap-2 " + (activeSection === "overview" ? "menu-active" : "");
+  const dashBranch = createElement("span", {
+    className: "w-3 h-px bg-slate-200 shrink-0",
+  });
+  dashLink.appendChild(dashBranch);
   dashLink.appendChild(createSidebarIcon("dashboard"));
   dashLink.appendChild(document.createTextNode("Dashboard"));
   dashLink.addEventListener("click", (e) => {
@@ -933,7 +1344,7 @@ function renderSidebar(): HTMLElement {
   sidebar.appendChild(nav);
 
   const footer = createElement("div", {
-    className: "mt-auto pt-4 px-5 border-t border-slate-200 text-[0.8rem] text-slate-500 text-center",
+    className: "mt-auto pt-4 pb-3 px-5 border-t border-slate-200 text-[0.75rem] text-slate-500 text-center",
   });
   {
     const today = new Date();
@@ -1122,6 +1533,7 @@ function renderTopBar(): HTMLElement {
         selectedPortfolioId = p.portfolioId;
         selectedProjectId = p.id;
         activeSection = "project-details";
+        activeProjectDetailsTab = "details";
         render();
       });
       notifList.appendChild(row);
@@ -1177,6 +1589,7 @@ function renderTopBar(): HTMLElement {
           selectedPortfolioId = project.portfolioId;
           selectedProjectId = project.id;
           activeSection = "project-details";
+          activeProjectDetailsTab = "details";
         } else {
           activeSection = "admin-resources";
         }
@@ -1200,43 +1613,37 @@ function renderTopBar(): HTMLElement {
   notificationDropdown.appendChild(notifPanel);
   right.appendChild(notificationDropdown);
 
-  const dropdown = createElement("div", { className: "dropdown dropdown-end" });
-  const trigger = createElement("button", {
+  const svgNS = "http://www.w3.org/2000/svg";
+  const logoutTopBtn = createElement("button", {
+    type: "button",
     className:
-      "btn btn-ghost btn-sm gap-2 normal-case rounded-none min-h-9 h-9 " +
-      "hover:bg-slate-100 active:bg-slate-200 border border-transparent hover:border-slate-200",
+      "btn btn-ghost btn-xs gap-1 normal-case min-h-7 h-7 rounded-md px-1.5 " +
+      "hover:bg-slate-100 active:bg-slate-200 border border-transparent hover:border-slate-200 text-slate-600",
   }) as HTMLButtonElement;
-  trigger.type = "button";
-  trigger.setAttribute("tabIndex", "0");
-  const avatar = createElement("div", {
-    className: "avatar placeholder shrink-0",
+  logoutTopBtn.setAttribute("aria-label", "Log out");
+  /* Lucide log-out — https://lucide.dev/icons/log-out (ISC) */
+  const loSvg = document.createElementNS(svgNS, "svg");
+  loSvg.setAttribute("viewBox", "0 0 24 24");
+  loSvg.setAttribute(
+    "class",
+    "w-3.5 h-3.5 shrink-0 stroke-current fill-none [stroke-width:2] stroke-linecap-round stroke-linejoin-round",
+  );
+  loSvg.setAttribute("aria-hidden", "true");
+  for (const d of [
+    "m16 17 5-5-5-5",
+    "M21 12H9",
+    "M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4",
+  ]) {
+    const p = document.createElementNS(svgNS, "path");
+    p.setAttribute("d", d);
+    loSvg.appendChild(p);
+  }
+  logoutTopBtn.appendChild(loSvg);
+  logoutTopBtn.appendChild(createElement("span", { className: "text-xs font-medium leading-none", text: "Log out" }));
+  logoutTopBtn.addEventListener("click", async () => {
+    if (supabase) await supabase.auth.signOut();
   });
-  const avatarInner = createElement("div", {
-    className: "flex items-center justify-center bg-slate-200 text-slate-600 rounded-none size-8 text-sm font-medium",
-  });
-  const avatarText = document.createTextNode("U");
-  avatarInner.appendChild(avatarText);
-  avatar.appendChild(avatarInner);
-  const userLabel = createElement("span", { className: "text-sm text-slate-600", text: "User" });
-  trigger.appendChild(avatar);
-  trigger.appendChild(userLabel);
-  dropdown.appendChild(trigger);
-  const menu = createElement("ul", {
-    className:
-      "menu dropdown-content menu-sm z-[100] mt-2 w-52 rounded-none bg-base-100 border border-slate-200 p-1",
-  });
-  ["Log in", "Profile", "Settings", "Log out"].forEach((label) => {
-    const li = document.createElement("li");
-    const a = document.createElement("a");
-    a.href = "#";
-    a.textContent = label;
-    a.className = "text-slate-600";
-    a.addEventListener("click", (e) => e.preventDefault());
-    li.appendChild(a);
-    menu.appendChild(li);
-  });
-  dropdown.appendChild(menu);
-  right.appendChild(dropdown);
+  right.appendChild(logoutTopBtn);
   topbar.appendChild(right);
   return topbar;
 }
@@ -1612,23 +2019,7 @@ function renderDashboardPortfolios(): HTMLElement {
   const forecastMonths: string[] = quarterMonths.map((m) => `${dataYear}-${String(m).padStart(2, "0")}`);
 
   function getWorkingHoursForMonth(monthStr: string): number {
-    const [y, m] = monthStr.split("-").map(Number);
-    const month = m - 1;
-    const last = new Date(y, month + 1, 0);
-    let count = 0;
-    for (let d = 1; d <= last.getDate(); d++) {
-      const date = new Date(y, month, d);
-      if (date.getDay() >= 1 && date.getDay() <= 5) count++;
-    }
-    if (m === 1) {
-      const jan1 = new Date(y, 0, 1).getDay();
-      if (jan1 >= 1 && jan1 <= 5) count--;
-    }
-    if (m === 12) {
-      const dec25 = new Date(y, 11, 25).getDay();
-      if (dec25 >= 1 && dec25 <= 5) count--;
-    }
-    return 8 * Math.max(0, count);
+    return getForecastWorkingHoursForMonth(monthStr);
   }
 
   function isMonthInAssignment(member: ProjectTeamMember, monthStr: string): boolean {
@@ -1647,7 +2038,11 @@ function renderDashboardPortfolios(): HTMLElement {
     const teamPct = member.teamAllocationPct / 100;
     const rev = hoursInMonth * sowPct * member.rate;
     const cost = hoursInMonth * teamPct * member.cost;
-    return { rev, cost };
+    const pto = getProjectPtoForecastDeductions(member, monthStr);
+    return {
+      rev: Math.max(0, rev - pto.rev),
+      cost: Math.max(0, cost - pto.cost),
+    };
   }
 
   const members = projectTeamMembers;
@@ -1775,11 +2170,12 @@ function renderDashboardPortfolios(): HTMLElement {
   const iconClass = "w-5 h-5";
   const iconStroke = 'stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"';
   function iconRevenue(): SVGElement {
+    /* Lucide banknote-arrow-up — https://lucide.dev/icons/banknote-arrow-up (ISC) */
     const svg = document.createElementNS(svgNS, "svg");
     svg.setAttribute("class", iconClass);
     svg.setAttribute("fill", "none");
     svg.setAttribute("viewBox", "0 0 24 24");
-    svg.innerHTML = `<path ${iconStroke} d="M12 2v20M17 5H9.5a3.5 3.5 0 000 7h5a3.5 3.5 0 010 7H6"/>`;
+    svg.innerHTML = `<path ${iconStroke} d="M12 18H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5"/><path ${iconStroke} d="M18 12h.01"/><path ${iconStroke} d="M19 22v-6"/><path ${iconStroke} d="m22 19-3-3-3 3"/><path ${iconStroke} d="M6 12h.01"/><circle cx="12" cy="12" r="2" fill="none" ${iconStroke}/>`;
     return svg;
   }
   function iconTrophy(): SVGElement {
@@ -1791,19 +2187,21 @@ function renderDashboardPortfolios(): HTMLElement {
     return svg;
   }
   function iconCost(): SVGElement {
+    /* Lucide banknote-arrow-down — https://lucide.dev/icons/banknote-arrow-down (ISC) */
     const svg = document.createElementNS(svgNS, "svg");
     svg.setAttribute("class", iconClass);
     svg.setAttribute("fill", "none");
     svg.setAttribute("viewBox", "0 0 24 24");
-    svg.innerHTML = `<path ${iconStroke} d="M21 4H3v16h18V4zM3 10h18M7 15h2"/>`;
+    svg.innerHTML = `<path ${iconStroke} d="M12 18H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5"/><path ${iconStroke} d="m16 19 3 3 3-3"/><path ${iconStroke} d="M18 12h.01"/><path ${iconStroke} d="M19 16v6"/><path ${iconStroke} d="M6 12h.01"/><circle cx="12" cy="12" r="2" fill="none" ${iconStroke}/>`;
     return svg;
   }
   function iconPercent(): SVGElement {
+    /* Lucide hand-coins — https://lucide.dev/icons/hand-coins (ISC) */
     const svg = document.createElementNS(svgNS, "svg");
     svg.setAttribute("class", iconClass);
     svg.setAttribute("fill", "none");
     svg.setAttribute("viewBox", "0 0 24 24");
-    svg.innerHTML = `<path ${iconStroke} d="M8 7h8M8 17h8M7 17l5-10M17 7l-5 10"/>`;
+    svg.innerHTML = `<path ${iconStroke} d="M11 15h2a2 2 0 1 0 0-4h-3c-.6 0-1.1.2-1.4.6L3 17"/><path ${iconStroke} d="m7 21 1.6-1.4c.3-.4.8-.6 1.4-.6h4c1.1 0 2.1-.4 2.8-1.2l4.6-4.4a2 2 0 0 0-2.75-2.91l-4.2 3.9"/><path ${iconStroke} d="m2 16 6 6"/><circle cx="16" cy="9" r="2.9" fill="none" ${iconStroke}/><circle cx="6" cy="5" r="3" fill="none" ${iconStroke}/>`;
     return svg;
   }
   function iconChart(): SVGElement {
@@ -1830,7 +2228,7 @@ function renderDashboardPortfolios(): HTMLElement {
     { title: "Total Revenue", value: formatCurrency(totalRevenue), change: revenueChange, vsLabel: `vs. ${formatCurrency(totalRevenuePrev)} ${prevPeriodLabel}`, icon: iconRevenue, color: "text-success" },
     { title: "Top portfolio by revenue", value: topPortfolioName, change: null, vsLabel: `Year ${dataYear}`, icon: iconTrophy, color: "text-secondary" },
     { title: "Total Costs", value: formatCurrency(totalCost), change: costChange, vsLabel: `vs. ${formatCurrency(totalCostPrev)} ${prevPeriodLabel}`, icon: iconCost, color: "text-error", invertChangeColor: true },
-    { title: "Operative margin", value: operativeMargin, change: marginChange, vsLabel: `vs. ${prevPeriodLabel}`, icon: iconPercent, color: "text-info" },
+    { title: "Operative Margin", value: operativeMargin, change: marginChange, vsLabel: `vs. ${prevPeriodLabel}`, icon: iconPercent, color: "text-info" },
     { title: "ROI", value: roi, change: roiChange, vsLabel: `vs. ${prevPeriodLabel}`, icon: iconChart, color: "text-indigo-600" },
   ];
   const statItemsAll = [
@@ -2457,24 +2855,7 @@ function renderPortfolioDetails(): HTMLElement {
   const forecastMonths: string[] = quarterMonths.map((m) => `${dataYear}-${String(m).padStart(2, "0")}`);
 
   function getWorkingHoursForMonth(monthStr: string): number {
-    const [y, m] = monthStr.split("-").map(Number);
-    const year = y;
-    const month = m - 1;
-    const last = new Date(year, month + 1, 0);
-    let count = 0;
-    for (let d = 1; d <= last.getDate(); d++) {
-      const date = new Date(year, month, d);
-      if (date.getDay() >= 1 && date.getDay() <= 5) count++;
-    }
-    if (m === 1) {
-      const jan1 = new Date(year, 0, 1).getDay();
-      if (jan1 >= 1 && jan1 <= 5) count--;
-    }
-    if (m === 12) {
-      const dec25 = new Date(year, 11, 25).getDay();
-      if (dec25 >= 1 && dec25 <= 5) count--;
-    }
-    return 8 * Math.max(0, count);
+    return getForecastWorkingHoursForMonth(monthStr);
   }
 
   function isMonthInAssignment(member: ProjectTeamMember, monthStr: string): boolean {
@@ -2493,7 +2874,11 @@ function renderPortfolioDetails(): HTMLElement {
     const teamPct = member.teamAllocationPct / 100;
     const rev = hoursInMonth * sowPct * member.rate;
     const cost = hoursInMonth * teamPct * member.cost;
-    return { rev, cost };
+    const pto = getProjectPtoForecastDeductions(member, monthStr);
+    return {
+      rev: Math.max(0, rev - pto.rev),
+      cost: Math.max(0, cost - pto.cost),
+    };
   }
 
   const portfolioProjectIds = new Set(related.map((p) => p.id));
@@ -2627,11 +3012,12 @@ function renderPortfolioDetails(): HTMLElement {
   const iconClass = "w-5 h-5";
   const iconStroke = 'stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"';
   function iconRevenue(): SVGElement {
+    /* Lucide banknote-arrow-up — https://lucide.dev/icons/banknote-arrow-up (ISC) */
     const svg = document.createElementNS(svgNS, "svg");
     svg.setAttribute("class", iconClass);
     svg.setAttribute("fill", "none");
     svg.setAttribute("viewBox", "0 0 24 24");
-    svg.innerHTML = `<path ${iconStroke} d="M12 2v20M17 5H9.5a3.5 3.5 0 000 7h5a3.5 3.5 0 010 7H6"/>`;
+    svg.innerHTML = `<path ${iconStroke} d="M12 18H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5"/><path ${iconStroke} d="M18 12h.01"/><path ${iconStroke} d="M19 22v-6"/><path ${iconStroke} d="m22 19-3-3-3 3"/><path ${iconStroke} d="M6 12h.01"/><circle cx="12" cy="12" r="2" fill="none" ${iconStroke}/>`;
     return svg;
   }
   function iconProjects(): SVGElement {
@@ -2651,19 +3037,21 @@ function renderPortfolioDetails(): HTMLElement {
     return svg;
   }
   function iconCost(): SVGElement {
+    /* Lucide banknote-arrow-down — https://lucide.dev/icons/banknote-arrow-down (ISC) */
     const svg = document.createElementNS(svgNS, "svg");
     svg.setAttribute("class", iconClass);
     svg.setAttribute("fill", "none");
     svg.setAttribute("viewBox", "0 0 24 24");
-    svg.innerHTML = `<path ${iconStroke} d="M21 4H3v16h18V4zM3 10h18M7 15h2"/>`;
+    svg.innerHTML = `<path ${iconStroke} d="M12 18H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5"/><path ${iconStroke} d="m16 19 3 3 3-3"/><path ${iconStroke} d="M18 12h.01"/><path ${iconStroke} d="M19 16v6"/><path ${iconStroke} d="M6 12h.01"/><circle cx="12" cy="12" r="2" fill="none" ${iconStroke}/>`;
     return svg;
   }
   function iconPercent(): SVGElement {
+    /* Lucide hand-coins — https://lucide.dev/icons/hand-coins (ISC) */
     const svg = document.createElementNS(svgNS, "svg");
     svg.setAttribute("class", iconClass);
     svg.setAttribute("fill", "none");
     svg.setAttribute("viewBox", "0 0 24 24");
-    svg.innerHTML = `<path ${iconStroke} d="M8 7h8M8 17h8M7 17l5-10M17 7l-5 10"/>`;
+    svg.innerHTML = `<path ${iconStroke} d="M11 15h2a2 2 0 1 0 0-4h-3c-.6 0-1.1.2-1.4.6L3 17"/><path ${iconStroke} d="m7 21 1.6-1.4c.3-.4.8-.6 1.4-.6h4c1.1 0 2.1-.4 2.8-1.2l4.6-4.4a2 2 0 0 0-2.75-2.91l-4.2 3.9"/><path ${iconStroke} d="m2 16 6 6"/><circle cx="16" cy="9" r="2.9" fill="none" ${iconStroke}/><circle cx="6" cy="5" r="3" fill="none" ${iconStroke}/>`;
     return svg;
   }
   function iconChart(): SVGElement {
@@ -2690,7 +3078,7 @@ function renderPortfolioDetails(): HTMLElement {
     { title: "Revenue", value: formatCurrency(totalRevenue), change: revenueChange, vsLabel: `vs. ${formatCurrency(totalRevenuePrev)} ${prevPeriodLabel}`, icon: iconRevenue, color: "text-success" },
     { title: "Top project by revenue", value: topProjectName, change: null, vsLabel: `Year ${currentYear}`, icon: iconTrophy, color: "text-secondary" },
     { title: "Total costs", value: formatCurrency(totalCost), change: costChange, vsLabel: `vs. ${formatCurrency(totalCostPrev)} ${prevPeriodLabel}`, icon: iconCost, color: "text-error", invertChangeColor: true },
-    { title: "Operative margin", value: operativeMargin, change: marginChange, vsLabel: `vs. ${prevPeriodLabel}`, icon: iconPercent, color: "text-info" },
+    { title: "Operative Margin", value: operativeMargin, change: marginChange, vsLabel: `vs. ${prevPeriodLabel}`, icon: iconPercent, color: "text-info" },
     { title: "ROI", value: roi, change: roiChange, vsLabel: `vs. ${prevPeriodLabel}`, icon: iconChart, color: "text-indigo-600" },
   ];
   const statItemsAll = [
@@ -3958,7 +4346,10 @@ function renderProjectDetails(): HTMLElement {
     const detailsBlock = createElement("div", {
       className: "mt-2 flex flex-col gap-4",
     });
-    const projectMembers = projectTeamMembers.filter((m) => m.projectId === project.id);
+    const nowForResources = new Date();
+    const inProgressMonthStr = `${nowForResources.getFullYear()}-${String(nowForResources.getMonth() + 1).padStart(2, "0")}`;
+    const allProjectMembers = projectTeamMembers.filter((m) => m.projectId === project.id);
+    const projectMembers = allProjectMembers.filter((m) => isTeamMemberActiveInMonth(m, inProgressMonthStr));
     const resourcesRow = createElement("div", {
       className: "rounded-none bg-white border border-slate-200/80 p-4 min-w-0",
     });
@@ -4053,9 +4444,11 @@ function renderProjectDetails(): HTMLElement {
         ro.observe(resourcesScrollWrap);
       });
     } else {
-      resourcesInner.appendChild(
-        createElement("p", { className: "text-sm text-slate-500", text: "No team members yet. Add them in the Halo Resources tab." }),
-      );
+      const emptyMsg =
+        allProjectMembers.length === 0
+          ? "No team members yet. Add them in the Halo Resources tab."
+          : `No resources with an active assignment in ${nowForResources.toLocaleString("en-US", { month: "long", year: "numeric" })}. Adjust assignment dates in Halo Resources if needed.`;
+      resourcesInner.appendChild(createElement("p", { className: "text-sm text-slate-500", text: emptyMsg }));
       resourcesScrollWrap.appendChild(resourcesInner);
     }
     resourcesRow.appendChild(resourcesScrollWrap);
@@ -5770,6 +6163,650 @@ function renderProjectDetails(): HTMLElement {
   if (activeProjectDetailsTab === "financials") {
     const financialsBlock = createElement("div", { className: "mt-2 flex flex-col gap-1 overflow-visible" });
     const members = projectTeamMembers.filter((m) => m.projectId === project.id);
+
+    function openPtoReportModal(): void {
+      const reportOverlay = createModalOverlay(1);
+      const reportModal = createModalBox("border-0 flex flex-col min-h-0 max-h-[90vh]", "max-w-3xl");
+      reportModal.addEventListener("click", (e) => e.stopPropagation());
+
+      const reportHeader = createElement("div", {
+        className: "flex items-center justify-between gap-3 border-b border-slate-100 pb-3 mb-3 shrink-0",
+      });
+
+      const reportTitleWrap = createElement("div", { className: "min-w-0" });
+      const reportIconBg = createElement("div", {
+        className: "shrink-0 w-7 h-7 rounded-md bg-slate-100 flex items-center justify-center",
+      });
+      const reportIcon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      reportIcon.setAttribute("class", "w-4 h-4 shrink-0 text-slate-600");
+      reportIcon.setAttribute("viewBox", "0 0 24 24");
+      reportIcon.setAttribute("fill", "none");
+      reportIcon.setAttribute("stroke", "currentColor");
+      reportIcon.setAttribute("stroke-width", "1.5");
+      reportIcon.setAttribute("stroke-linecap", "round");
+      reportIcon.setAttribute("stroke-linejoin", "round");
+      reportIcon.setAttribute("aria-hidden", "true");
+      reportIcon.innerHTML =
+        '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="14" y2="17"/>';
+      reportIconBg.appendChild(reportIcon);
+
+      const reportTitle = createElement("h3", {
+        className: "m-0 text-[0.85rem] font-semibold text-slate-800",
+        text: "PTO Report",
+      });
+      reportTitleWrap.appendChild(reportTitle);
+
+      const reportCloseX = createElement("button", { className: BTN_MODAL_CLOSE, text: "×" }) as HTMLButtonElement;
+      reportCloseX.type = "button";
+      reportHeader.appendChild(reportTitleWrap);
+      reportHeader.appendChild(reportCloseX);
+      reportModal.appendChild(reportHeader);
+
+      const filterInputClass =
+        "input input-bordered input-sm min-w-0 text-xs border border-slate-200 rounded-md bg-slate-50 text-slate-800 min-h-8 focus:bg-white focus:border-indigo-400 focus:outline-none focus:ring-1 focus:ring-indigo-400/30";
+
+      const filtersRow = createElement("div", {
+        className: "flex flex-wrap items-end gap-3 mb-3 shrink-0",
+      });
+      const nameFilterWrap = createElement("div", { className: "flex flex-col gap-1 min-w-[10rem] flex-1" });
+      nameFilterWrap.appendChild(
+        createElement("span", {
+          className: "text-xs text-slate-500 font-normal",
+          text: "Employee name",
+        }),
+      );
+      const nameFilterInput = createElement("input") as HTMLInputElement;
+      nameFilterInput.type = "search";
+      nameFilterInput.placeholder = "Filter by name…";
+      nameFilterInput.autocomplete = "off";
+      nameFilterInput.className = filterInputClass + " w-full";
+      nameFilterWrap.appendChild(nameFilterInput);
+
+      const fromWrap = createElement("div", { className: "flex flex-col gap-1 w-[9.75rem] shrink-0" });
+      fromWrap.appendChild(
+        createElement("span", {
+          className: "text-xs text-slate-500 font-normal",
+          text: "From",
+        }),
+      );
+      const dateFromInput = createElement("input") as HTMLInputElement;
+      dateFromInput.type = "date";
+      dateFromInput.className = filterInputClass + " w-full";
+      fromWrap.appendChild(dateFromInput);
+
+      const toWrap = createElement("div", { className: "flex flex-col gap-1 w-[9.75rem] shrink-0" });
+      toWrap.appendChild(
+        createElement("span", {
+          className: "text-xs text-slate-500 font-normal",
+          text: "To",
+        }),
+      );
+      const dateToInput = createElement("input") as HTMLInputElement;
+      dateToInput.type = "date";
+      dateToInput.className = filterInputClass + " w-full";
+      toWrap.appendChild(dateToInput);
+
+      filtersRow.appendChild(nameFilterWrap);
+      filtersRow.appendChild(fromWrap);
+      filtersRow.appendChild(toWrap);
+      reportModal.appendChild(filtersRow);
+
+      const statsStrip = createElement("div", {
+        className:
+          "flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 text-[0.65rem] leading-snug text-slate-400 border-b border-slate-100 pb-2 mb-2 shrink-0",
+      });
+      reportModal.appendChild(statsStrip);
+
+      const tableScroll = createElement("div", {
+        className: "overflow-auto rounded-lg border border-slate-200 min-h-[12rem] max-h-[min(24rem,50vh)] bg-white",
+      });
+      const ptoTable = document.createElement("table");
+      ptoTable.className =
+        "table table-xs w-full border-collapse [&_thead]:bg-slate-50 [&_thead]:sticky [&_thead]:top-0 [&_thead]:z-[1] " +
+        "[&_th]:py-2.5 [&_th]:px-3 [&_td]:py-2 [&_td]:px-3 [&_th]:text-xs [&_td]:text-xs [&_th]:font-semibold [&_th]:text-slate-600 [&_td]:text-slate-700 " +
+        "[&_tbody_tr:hover_td]:bg-slate-50/80 [&_tbody_td]:border-b [&_tbody_td]:border-slate-100";
+      const ptoThead = document.createElement("thead");
+      const ptoThr = document.createElement("tr");
+      const ptoHeadCols: { label: string; align: "left" | "right" }[] = [
+        { label: "Date", align: "left" },
+        { label: "Employee", align: "left" },
+        { label: "Role", align: "left" },
+        { label: "Revenue impact", align: "left" },
+        { label: "Actions", align: "right" },
+      ];
+      ptoHeadCols.forEach(({ label, align }) => {
+        const th = document.createElement("th");
+        th.className =
+          (align === "right" ? "text-right " : "text-left ") + "whitespace-nowrap" + (align === "right" ? " w-px" : "");
+        th.textContent = label;
+        ptoThr.appendChild(th);
+      });
+      ptoThead.appendChild(ptoThr);
+      ptoTable.appendChild(ptoThead);
+      const ptoTbody = document.createElement("tbody");
+      ptoTable.appendChild(ptoTbody);
+      tableScroll.appendChild(ptoTable);
+      reportModal.appendChild(tableScroll);
+
+      const reportFooter = createElement("div", {
+        className: "flex justify-end pt-3 mt-3 border-t border-slate-100 shrink-0",
+      });
+      const reportCloseBtn = createElement("button", { className: BTN_OUTLINE_SM, text: "Close" }) as HTMLButtonElement;
+      reportCloseBtn.type = "button";
+      reportFooter.appendChild(reportCloseBtn);
+      reportModal.appendChild(reportFooter);
+      reportOverlay.appendChild(reportModal);
+
+      function getFilteredPtoRows(): ProjectPtoLogEntry[] {
+        const nameQ = nameFilterInput.value.trim().toLowerCase();
+        const from = dateFromInput.value.trim();
+        const to = dateToInput.value.trim();
+        return projectPtoLogs
+          .filter((r) => r.projectId === project.id)
+          .filter((r) => {
+            if (nameQ && !r.employeeName.toLowerCase().includes(nameQ)) return false;
+            if (from && r.dateYmd < from) return false;
+            if (to && r.dateYmd > to) return false;
+            return true;
+          })
+          .sort((a, b) =>
+            a.dateYmd < b.dateYmd ? 1 : a.dateYmd > b.dateYmd ? -1 : b.loggedAt.localeCompare(a.loggedAt),
+          );
+      }
+
+      function updateStatsStrip(): void {
+        const filtered = getFilteredPtoRows();
+        const n = filtered.length;
+        const people = new Set(filtered.map((r) => r.projectTeamMemberId)).size;
+        const projectTotal = projectPtoLogs.filter((r) => r.projectId === project.id).length;
+        const filtersActive =
+          nameFilterInput.value.trim() !== "" ||
+          Boolean(dateFromInput.value.trim()) ||
+          Boolean(dateToInput.value.trim());
+
+        statsStrip.replaceChildren();
+        const main = createElement("span", {
+          className: "inline-flex flex-wrap items-baseline gap-x-1",
+        });
+        main.appendChild(
+          createElement("span", {
+            className: "font-medium tabular-nums text-slate-500",
+            text: String(n),
+          }),
+        );
+        main.appendChild(
+          createElement("span", { text: n === 1 ? " PTO day · " : " PTO days · " }),
+        );
+        main.appendChild(
+          createElement("span", {
+            className: "font-medium tabular-nums text-slate-500",
+            text: String(people),
+          }),
+        );
+        main.appendChild(
+          createElement("span", { text: people === 1 ? " resource" : " resources" }),
+        );
+        statsStrip.appendChild(main);
+        if (filtersActive && projectTotal > n) {
+          statsStrip.appendChild(
+            createElement("span", {
+              className: "text-slate-400/55 font-normal",
+              text: ` · ${projectTotal} on project`,
+            }),
+          );
+        }
+      }
+
+      function paintPtoTable(): void {
+        const rows = getFilteredPtoRows();
+        updateStatsStrip();
+        ptoTbody.replaceChildren();
+        if (rows.length === 0) {
+          const tr = document.createElement("tr");
+          const td = document.createElement("td");
+          td.colSpan = 5;
+          td.className = "text-xs text-slate-500 text-center py-10";
+          td.textContent =
+            projectPtoLogs.some((r) => r.projectId === project.id)
+              ? "No PTO entries match the filters."
+              : "No PTO has been logged for this project yet.";
+          tr.appendChild(td);
+          ptoTbody.appendChild(tr);
+          return;
+        }
+        rows.forEach((r) => {
+          const rowId = r.id;
+          const tr = document.createElement("tr");
+          const tdDate = document.createElement("td");
+          tdDate.className = "whitespace-nowrap tabular-nums text-slate-700";
+          tdDate.textContent = r.dateYmd;
+          const tdEmp = document.createElement("td");
+          tdEmp.className = "font-medium text-slate-800";
+          tdEmp.textContent = r.employeeName;
+          const tdRole = document.createElement("td");
+          tdRole.className = "text-slate-600 max-w-[14rem] truncate";
+          tdRole.title = r.mercerRole || "";
+          tdRole.textContent = r.mercerRole?.trim() ? r.mercerRole : "—";
+          const tdRev = document.createElement("td");
+          tdRev.className = "text-slate-700";
+          tdRev.textContent = r.revenueImpact ? "Yes" : "No";
+          const tdAct = document.createElement("td");
+          tdAct.className = "text-right whitespace-nowrap w-px";
+          const delBtn = createElement("button", {
+            type: "button",
+            className:
+              "btn btn-ghost btn-xs rounded-md text-slate-500 hover:text-error hover:bg-red-50/80 font-normal",
+            text: "Delete",
+          }) as HTMLButtonElement;
+          delBtn.addEventListener("click", async (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            const confirmed = await openConfirmModal({
+              title: "Delete PTO entry?",
+              message: `Remove the PTO record for ${r.employeeName} on ${r.dateYmd}? This cannot be undone.`,
+              confirmLabel: "Delete",
+              danger: true,
+              stacked: true,
+            });
+            if (!confirmed) return;
+            if (supabase) {
+              const { error: delErr } = await supabase.from("project_pto_logs").delete().eq("id", rowId);
+              if (delErr) {
+                void openInfoModal({
+                  title: "Could not delete PTO",
+                  message: delErr.message,
+                  okLabel: "OK",
+                  stacked: true,
+                });
+                return;
+              }
+            }
+            const idx = projectPtoLogs.findIndex((x) => x.id === rowId);
+            if (idx >= 0) projectPtoLogs.splice(idx, 1);
+            paintPtoTable();
+            render();
+          });
+          tdAct.appendChild(delBtn);
+          tr.appendChild(tdDate);
+          tr.appendChild(tdEmp);
+          tr.appendChild(tdRole);
+          tr.appendChild(tdRev);
+          tr.appendChild(tdAct);
+          ptoTbody.appendChild(tr);
+        });
+      }
+
+      paintPtoTable();
+      nameFilterInput.addEventListener("input", paintPtoTable);
+      dateFromInput.addEventListener("change", paintPtoTable);
+      dateToInput.addEventListener("change", paintPtoTable);
+
+      function closeReportModal(): void {
+        reportOverlay.remove();
+      }
+      reportOverlay.addEventListener("click", (e) => {
+        if (e.target === reportOverlay) closeReportModal();
+      });
+      reportCloseX.addEventListener("click", closeReportModal);
+      reportCloseBtn.addEventListener("click", closeReportModal);
+
+      document.body.appendChild(reportOverlay);
+    }
+
+    function openLogPtoModal(): void {
+      const overlay = createModalOverlay();
+      const modal = createModalBox("border-0");
+      modal.addEventListener("click", (e) => e.stopPropagation());
+
+      const modalHeader = createElement("div", {
+        className: "flex items-center justify-between gap-3 border-b border-slate-100 pb-3 mb-3",
+      });
+      const modalTitle = createElement("h3", {
+        className: "m-0 text-[0.85rem] font-semibold text-slate-800",
+        text: "Log PTO",
+      });
+      const closeBtn = createElement("button", { className: BTN_MODAL_CLOSE, text: "×" }) as HTMLButtonElement;
+      closeBtn.type = "button";
+      modalHeader.appendChild(modalTitle);
+      modalHeader.appendChild(closeBtn);
+      modal.appendChild(modalHeader);
+
+      const rowClass = "flex items-center gap-3 w-full min-w-0";
+      const labelClass = "text-xs text-slate-500 font-normal shrink-0 w-32";
+      const inputClass =
+        "input input-bordered input-sm flex-1 min-w-0 text-xs border border-slate-200 rounded-md bg-slate-50 text-slate-800 min-h-8 focus:bg-white focus:border-indigo-400 focus:outline-none focus:ring-1 focus:ring-indigo-400/30";
+      const selectFieldClass =
+        SELECT_BASE + " flex-1 min-w-0 min-h-8 text-xs bg-slate-50 border-slate-200 text-slate-800 focus:border-indigo-400 focus:outline-none focus:ring-1 focus:ring-indigo-400/30";
+
+      const form = createElement("form", { className: "flex flex-col gap-3" }) as HTMLFormElement;
+
+      if (members.length === 0) {
+        form.appendChild(
+          createElement("p", {
+            className: "text-xs text-slate-500 m-0",
+            text: "No team assignments on this project. Add resources in the Halo Resources tab.",
+          }),
+        );
+      }
+
+      const empGroup = createElement("div", { className: rowClass });
+      const empLabel = createElement("label", { className: labelClass, text: "Employee Name" }) as HTMLLabelElement;
+      empLabel.htmlFor = "modal-pto-employee";
+      empLabel.title =
+        "If this person has several assignment periods on the project, the app picks the correct row from each PTO date (rate/allocation for that period).";
+      const employeeSelect = document.createElement("select");
+      employeeSelect.id = "modal-pto-employee";
+      employeeSelect.name = "employee";
+      employeeSelect.className = selectFieldClass;
+      employeeSelect.required = members.length > 0;
+      const empPlaceholder = document.createElement("option");
+      empPlaceholder.value = "";
+      empPlaceholder.textContent = members.length ? "Select…" : "No team on project";
+      employeeSelect.appendChild(empPlaceholder);
+      const seenPickerKeys = new Set<string>();
+      const pickerOptions: { key: string; label: string }[] = [];
+      members.forEach((m) => {
+        const key = encodePtoEmployeePickerValue(m.employeeName ?? "", m.mercerRole ?? "");
+        if (seenPickerKeys.has(key)) return;
+        seenPickerKeys.add(key);
+        const nm = (m.employeeName ?? "").trim();
+        const rl = (m.mercerRole ?? "").trim();
+        pickerOptions.push({
+          key,
+          label: rl ? `${nm} · ${rl}` : nm || "—",
+        });
+      });
+      pickerOptions.sort((a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: "base" }));
+      pickerOptions.forEach(({ key, label }) => {
+        const o = document.createElement("option");
+        o.value = key;
+        o.textContent = label;
+        employeeSelect.appendChild(o);
+      });
+      employeeSelect.disabled = pickerOptions.length === 0;
+      empGroup.appendChild(empLabel);
+      empGroup.appendChild(employeeSelect);
+      form.appendChild(empGroup);
+
+      const dateFromGroup = createElement("div", { className: rowClass });
+      const dateFromLabel = createElement("label", { className: labelClass, text: "From" }) as HTMLLabelElement;
+      dateFromLabel.htmlFor = "modal-pto-date-from";
+      const dateFromInput = createElement("input") as HTMLInputElement;
+      dateFromInput.type = "date";
+      dateFromInput.id = "modal-pto-date-from";
+      dateFromInput.name = "dateFrom";
+      dateFromInput.required = true;
+      dateFromInput.className = inputClass;
+      dateFromInput.value = getTodayYMDLocal();
+      dateFromGroup.appendChild(dateFromLabel);
+      dateFromGroup.appendChild(dateFromInput);
+      form.appendChild(dateFromGroup);
+
+      const dateToGroup = createElement("div", { className: rowClass });
+      const dateToLabel = createElement("label", {
+        className: labelClass + " inline-flex flex-wrap items-baseline gap-x-1 gap-y-0",
+      }) as HTMLLabelElement;
+      dateToLabel.htmlFor = "modal-pto-date-to";
+      dateToLabel.appendChild(createElement("span", { text: "To" }));
+      dateToLabel.appendChild(
+        createElement("span", {
+          className: "text-[0.58rem] font-normal text-slate-400/65 normal-case tracking-wide",
+          text: "(inclusive)",
+        }),
+      );
+      const dateToInput = createElement("input") as HTMLInputElement;
+      dateToInput.type = "date";
+      dateToInput.id = "modal-pto-date-to";
+      dateToInput.name = "dateTo";
+      dateToInput.required = true;
+      dateToInput.className = inputClass;
+      dateToInput.value = getTodayYMDLocal();
+      dateToGroup.appendChild(dateToLabel);
+      dateToGroup.appendChild(dateToInput);
+      form.appendChild(dateToGroup);
+
+      const dateRangeError = createElement("p", {
+        className:
+          "hidden text-xs text-error m-0 pl-[calc(8rem+0.75rem)] max-w-full " +
+          "max-[480px]:pl-0 max-[480px]:pt-0",
+        text: "The start date (From) must be on or before the end date (To).",
+      });
+      form.appendChild(dateRangeError);
+
+      const revGroup = createElement("div", { className: rowClass });
+      const revLabel = createElement("label", { className: labelClass, text: "Revenue impact" }) as HTMLLabelElement;
+      revLabel.htmlFor = "modal-pto-revenue";
+      const revenueSelect = document.createElement("select");
+      revenueSelect.id = "modal-pto-revenue";
+      revenueSelect.name = "revenueImpact";
+      revenueSelect.className = selectFieldClass;
+      revenueSelect.required = true;
+      [["", "Select…"], ["yes", "Yes"], ["no", "No"]].forEach(([val, lab]) => {
+        const o = document.createElement("option");
+        o.value = val;
+        o.textContent = lab;
+        revenueSelect.appendChild(o);
+      });
+      revGroup.appendChild(revLabel);
+      revGroup.appendChild(revenueSelect);
+      form.appendChild(revGroup);
+
+      const formActions = createElement("div", {
+        className: "flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-100",
+      });
+      const cancelBtn = createElement("button", { className: BTN_GHOST_SM, text: "Cancel" }) as HTMLButtonElement;
+      cancelBtn.type = "button";
+      const submitBtn = createElement("button", { className: BTN_PRIMARY_SM, text: "Save" }) as HTMLButtonElement;
+      submitBtn.type = "submit";
+      submitBtn.disabled = members.length === 0;
+      formActions.appendChild(cancelBtn);
+      formActions.appendChild(submitBtn);
+      form.appendChild(formActions);
+
+      function validateDateRange(): void {
+        const fromYmd = dateFromInput.value.trim();
+        const toYmd = dateToInput.value.trim();
+        const invalid = Boolean(fromYmd && toYmd && fromYmd > toYmd);
+        const errBorder =
+          " !border-error focus:!border-error focus:!ring-2 focus:!ring-error/20 focus:outline-none";
+        if (invalid) {
+          dateRangeError.classList.remove("hidden");
+          dateFromInput.className = inputClass + errBorder;
+          dateToInput.className = inputClass + errBorder;
+        } else {
+          dateRangeError.classList.add("hidden");
+          dateFromInput.className = inputClass;
+          dateToInput.className = inputClass;
+        }
+        submitBtn.disabled = members.length === 0 || invalid || pickerOptions.length === 0;
+      }
+      dateFromInput.addEventListener("change", validateDateRange);
+      dateFromInput.addEventListener("input", validateDateRange);
+      dateToInput.addEventListener("change", validateDateRange);
+      dateToInput.addEventListener("input", validateDateRange);
+      employeeSelect.addEventListener("change", validateDateRange);
+      validateDateRange();
+
+      modal.appendChild(form);
+      overlay.appendChild(modal);
+
+      function closeModal(): void {
+        overlay.remove();
+      }
+      overlay.addEventListener("click", (e) => {
+        if (e.target === overlay) closeModal();
+      });
+      closeBtn.addEventListener("click", closeModal);
+      cancelBtn.addEventListener("click", closeModal);
+
+      form.addEventListener("submit", (e) => {
+        e.preventDefault();
+        if (members.length === 0) return;
+        const who = decodePtoEmployeePickerValue(employeeSelect.value);
+        if (!who || !employeeSelect.value) {
+          alert("Please select an employee.");
+          return;
+        }
+        const fromYmd = dateFromInput.value.trim();
+        const toYmd = dateToInput.value.trim();
+        if (!fromYmd || !toYmd) {
+          alert("Please select both start and end dates.");
+          return;
+        }
+        if (fromYmd > toYmd) {
+          validateDateRange();
+          return;
+        }
+        const allDaysInRange = enumerateDaysYmdInclusive(fromYmd, toYmd);
+        if (allDaysInRange.length === 0) {
+          alert("Invalid date range.");
+          return;
+        }
+        const days = filterWeekdaysYmd(allDaysInRange);
+        if (days.length === 0) {
+          void openInfoModal({
+            title: "No weekdays in range",
+            message:
+              "PTO is only saved for weekdays (Monday through Friday). The selected range has no weekdays—adjust the dates and try again.",
+            okLabel: "OK",
+            stacked: true,
+          });
+          return;
+        }
+        const rev = revenueSelect.value;
+        if (rev !== "yes" && rev !== "no") {
+          alert("Please select whether there is revenue impact.");
+          return;
+        }
+        const perDayResolved: { dateYmd: string; tm: ProjectTeamMember }[] = [];
+        const unresolvedDays: string[] = [];
+        for (const d of days) {
+          const tm = resolveProjectTeamMemberForPtoDay(project.id, who.n, who.r, d, members);
+          if (!tm) unresolvedDays.push(d);
+          else perDayResolved.push({ dateYmd: d, tm });
+        }
+        if (unresolvedDays.length > 0) {
+          const sample = unresolvedDays.slice(0, 5).join(", ");
+          const more = unresolvedDays.length > 5 ? ` (+${unresolvedDays.length - 5} more)` : "";
+          void openInfoModal({
+            title: "No assignment for these dates",
+            message: `For ${who.n}${who.r ? ` (${who.r})` : ""}, there is no team assignment on this project covering these weekdays: ${sample}${more}. Check Halo Resources date ranges or adjust the PTO dates.`,
+            okLabel: "OK",
+            stacked: true,
+          });
+          return;
+        }
+        const conflictDays = perDayResolved.filter(({ dateYmd, tm }) =>
+          hasPtoForMemberOnDay(project.id, tm.id, dateYmd),
+        );
+        if (conflictDays.length > 0) {
+          const sample = conflictDays
+            .slice(0, 5)
+            .map((x) => x.dateYmd)
+            .join(", ");
+          const more = conflictDays.length > 5 ? ` (+${conflictDays.length - 5} more)` : "";
+          void openInfoModal({
+            title: "PTO already logged",
+            message: `This employee already has PTO logged on: ${sample}${more}. A resource can have at most one PTO per day on this project. Adjust the range or remove existing entries.`,
+            okLabel: "OK",
+            stacked: true,
+          });
+          return;
+        }
+        const loggedAt = new Date().toISOString();
+        const revenueImpact = rev === "yes";
+        void (async () => {
+          if (supabase) {
+            const insertPayload = perDayResolved.map(({ dateYmd, tm }) => ({
+              project_id: project.id,
+              project_team_member_id: tm.id,
+              employee_name: tm.employeeName,
+              mercer_role: tm.mercerRole ?? "",
+              pto_date: dateYmd,
+              revenue_impact: revenueImpact,
+              logged_at: loggedAt,
+            }));
+            const { data: inserted, error: insErr } = await supabase
+              .from("project_pto_logs")
+              .insert(insertPayload)
+              .select(
+                "id, project_id, project_team_member_id, employee_name, mercer_role, pto_date, revenue_impact, logged_at",
+              );
+            if (insErr) {
+              void openInfoModal({
+                title: "Could not save PTO",
+                message:
+                  insErr.message ||
+                  "The PTO entries could not be saved. Check for duplicate days or database permissions.",
+                okLabel: "OK",
+                stacked: true,
+              });
+              return;
+            }
+            if (inserted && Array.isArray(inserted)) {
+              type InsRow = {
+                id: number;
+                project_id: number;
+                project_team_member_id: number;
+                employee_name: string | null;
+                mercer_role: string | null;
+                pto_date: string;
+                revenue_impact: boolean | null;
+                logged_at: string | null;
+              };
+              (inserted as InsRow[]).forEach((row) => {
+                projectPtoLogs.push({
+                  id: Number(row.id),
+                  projectId: Number(row.project_id),
+                  projectTeamMemberId: Number(row.project_team_member_id),
+                  employeeName: row.employee_name ?? "",
+                  mercerRole: row.mercer_role ?? "",
+                  dateYmd: String(row.pto_date).slice(0, 10),
+                  revenueImpact: Boolean(row.revenue_impact),
+                  loggedAt: row.logged_at ?? loggedAt,
+                });
+              });
+              nextProjectPtoLogId = projectPtoLogs.reduce((m, r) => Math.max(m, r.id), 0) + 1;
+            }
+          } else {
+            for (const { dateYmd, tm } of perDayResolved) {
+              projectPtoLogs.push({
+                id: nextProjectPtoLogId++,
+                projectId: project.id,
+                projectTeamMemberId: tm.id,
+                employeeName: tm.employeeName,
+                mercerRole: tm.mercerRole ?? "",
+                dateYmd,
+                revenueImpact,
+                loggedAt,
+              });
+            }
+          }
+          render();
+          const addAnother = await openYesNoModal({
+            title: "Log another PTO?",
+            message: "Do you want to log another PTO entry for this project?",
+            yesLabel: "Yes",
+            noLabel: "No",
+            stacked: true,
+          });
+          if (addAnother) {
+            employeeSelect.value = "";
+            const t = getTodayYMDLocal();
+            dateFromInput.value = t;
+            dateToInput.value = t;
+            revenueSelect.value = "";
+            validateDateRange();
+            employeeSelect.focus();
+          } else {
+            closeModal();
+          }
+        })();
+      });
+
+      document.body.appendChild(overlay);
+    }
+
     const monthLabels = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
     // Forecast range: driven by period filter (same as Portfolio Details: Last Year, This Year, Q1–Q4)
@@ -5789,13 +6826,54 @@ function renderProjectDetails(): HTMLElement {
               : [10, 11, 12];
     const forecastMonths: string[] = quarterMonths.map((m) => `${dataYear}-${String(m).padStart(2, "0")}`);
 
-    // Filter out members that have zero allocation (no rev/cost) across the whole selected year
-    const activeMembers = members.filter((member) =>
-      forecastMonths.some((monthStr) => {
-        const { rev, cost } = getCalculatedRevAndCost(member, monthStr);
-        return rev !== 0 || cost !== 0;
-      }),
-    );
+    function getWorkingHoursForMonthFin(monthStr: string): number {
+      return getForecastWorkingHoursForMonth(monthStr);
+    }
+
+    /** True if the given month (YYYY-MM) falls within the member's assignment start/end dates. */
+    function isMonthInAssignmentFin(member: ProjectTeamMember, monthStr: string): boolean {
+      const start = member.assignmentStartDate?.slice(0, 7) ?? null;
+      const end = member.assignmentEndDate?.slice(0, 7) ?? null;
+      if (!start && !end) return true;
+      if (start && monthStr < start) return false;
+      if (end && monthStr > end) return false;
+      return true;
+    }
+
+    /** Rev = hours per month × SOW × Rate − PTO (if revenue impacted). Cost = hours × Team × Cost − PTO cost. */
+    function getCalculatedRevAndCostFin(member: ProjectTeamMember, monthStr: string): { rev: number; cost: number } {
+      if (!isMonthInAssignmentFin(member, monthStr)) return { rev: 0, cost: 0 };
+      const hoursInMonth = getWorkingHoursForMonthFin(monthStr);
+      const sowPct = member.sowAllocationPct / 100;
+      const teamPct = member.teamAllocationPct / 100;
+      const rev = hoursInMonth * sowPct * member.rate;
+      const cost = hoursInMonth * teamPct * member.cost;
+      const pto = getProjectPtoForecastDeductions(member, monthStr);
+      return {
+        rev: Math.max(0, rev - pto.rev),
+        cost: Math.max(0, cost - pto.cost),
+      };
+    }
+
+    /** Aliases so forecast table/summary below use the same PTO-aware helpers (must exist before activeMembers). */
+    const getCalculatedRevAndCost = getCalculatedRevAndCostFin;
+    const getWorkingHoursForMonth = getWorkingHoursForMonthFin;
+
+    // Filter out members that have zero allocation (no rev/cost) across the whole selected period; sort by role then name
+    const activeMembers = members
+      .filter((member) =>
+        forecastMonths.some((monthStr) => {
+          const { rev, cost } = getCalculatedRevAndCost(member, monthStr);
+          return rev !== 0 || cost !== 0;
+        }),
+      )
+      .sort((a, b) => {
+        const roleA = (a.mercerRole ?? "").trim().toLowerCase();
+        const roleB = (b.mercerRole ?? "").trim().toLowerCase();
+        const byRole = roleA.localeCompare(roleB);
+        if (byRole !== 0) return byRole;
+        return (a.employeeName ?? "").localeCompare(b.employeeName ?? "");
+      });
 
     const periodLabel =
       activeProjectFinancialsPeriod === "last-year"
@@ -5804,8 +6882,59 @@ function renderProjectDetails(): HTMLElement {
           ? "This Year"
           : `Q${activeProjectFinancialsPeriod}`;
     const controls = createElement("div", {
-      className: "flex justify-end mb-3",
+      className: "flex items-center justify-between gap-2 mb-3 w-full flex-wrap",
     });
+    const ptoActionsLeft = createElement("div", {
+      className: "flex items-center gap-2 shrink-0",
+    });
+    const logPtoBtn = createElement("button", {
+      type: "button",
+      className:
+        "btn btn-ghost btn-sm gap-2 normal-case rounded-md bg-indigo-50 text-indigo-700 border-0 hover:bg-indigo-100 min-h-9 h-9 px-3 transition-colors shrink-0",
+    }) as HTMLButtonElement;
+    const logPtoIcon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    logPtoIcon.setAttribute("class", "w-4 h-4 shrink-0 text-indigo-600");
+    logPtoIcon.setAttribute("viewBox", "0 0 24 24");
+    logPtoIcon.setAttribute("fill", "none");
+    logPtoIcon.setAttribute("stroke", "currentColor");
+    logPtoIcon.setAttribute("stroke-width", "1.5");
+    logPtoIcon.setAttribute("stroke-linecap", "round");
+    logPtoIcon.setAttribute("stroke-linejoin", "round");
+    logPtoIcon.setAttribute("aria-hidden", "true");
+    logPtoIcon.innerHTML =
+      '<rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M12 11h4"/><path d="M12 16h4"/><path d="M8 11h.01"/><path d="M8 16h.01"/>';
+    logPtoBtn.appendChild(logPtoIcon);
+    logPtoBtn.appendChild(createElement("span", { className: "text-xs font-normal", text: "Log PTO" }));
+    logPtoBtn.addEventListener("click", () => openLogPtoModal());
+    const ptoReportToolbarBtn = createElement("button", {
+      type: "button",
+      className:
+        "btn btn-ghost btn-sm gap-2 normal-case rounded-md bg-slate-100 text-slate-600 border-0 hover:bg-slate-200 min-h-9 h-9 px-3 transition-colors shrink-0",
+      text: "PTO Report",
+    }) as HTMLButtonElement;
+
+    const ptoReportIcon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    ptoReportIcon.setAttribute("class", "w-4 h-4 shrink-0 text-slate-600");
+    ptoReportIcon.setAttribute("viewBox", "0 0 24 24");
+    ptoReportIcon.setAttribute("fill", "none");
+    ptoReportIcon.setAttribute("stroke", "currentColor");
+    ptoReportIcon.setAttribute("stroke-width", "1.5");
+    ptoReportIcon.setAttribute("stroke-linecap", "round");
+    ptoReportIcon.setAttribute("stroke-linejoin", "round");
+    ptoReportIcon.setAttribute("aria-hidden", "true");
+    ptoReportIcon.innerHTML =
+      '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="14" y2="17"/>';
+
+    ptoReportToolbarBtn.textContent = "";
+    ptoReportToolbarBtn.appendChild(ptoReportIcon);
+    ptoReportToolbarBtn.appendChild(createElement("span", { className: "text-xs font-normal", text: "PTO Report" }));
+
+    const projectPtoDaysCount = projectPtoLogs.filter((r) => r.projectId === project.id).length;
+    ptoReportToolbarBtn.title =
+      projectPtoDaysCount === 0
+        ? "Open PTO report"
+        : `Open PTO report — ${projectPtoDaysCount} PTO day${projectPtoDaysCount === 1 ? "" : "s"} on this project`;
+    ptoReportToolbarBtn.addEventListener("click", () => openPtoReportModal());
     const periodDropdown = createElement("div", { className: "dropdown dropdown-end shrink-0" });
     const periodTrigger = createElement("button", {
       type: "button",
@@ -5859,53 +6988,11 @@ function renderProjectDetails(): HTMLElement {
         setTimeout(() => document.addEventListener("click", close), 0);
       }
     });
+    ptoActionsLeft.appendChild(logPtoBtn);
+    ptoActionsLeft.appendChild(ptoReportToolbarBtn);
+    controls.appendChild(ptoActionsLeft);
     controls.appendChild(periodDropdown);
     financialsBlock.appendChild(controls);
-
-    /** Working hours for the month: 8 * (weekdays in month). Exclude Jan 1 and Dec 25 when they fall on a weekday. */
-    function getWorkingHoursForMonth(monthStr: string): number {
-      const [y, m] = monthStr.split("-").map(Number);
-      const year = y;
-      const month = m - 1; // 0-indexed for Date
-      const first = new Date(year, month, 1);
-      const last = new Date(year, month + 1, 0);
-      let count = 0;
-      for (let d = 1; d <= last.getDate(); d++) {
-        const date = new Date(year, month, d);
-        const dayOfWeek = date.getDay(); // 0=Sun, 1=Mon, ..., 6=Sat
-        if (dayOfWeek >= 1 && dayOfWeek <= 5) count++;
-      }
-      if (m === 1) {
-        const jan1 = new Date(year, 0, 1).getDay();
-        if (jan1 >= 1 && jan1 <= 5) count--;
-      }
-      if (m === 12) {
-        const dec25 = new Date(year, 11, 25).getDay();
-        if (dec25 >= 1 && dec25 <= 5) count--;
-      }
-      return 8 * Math.max(0, count);
-    }
-
-    /** True if the given month (YYYY-MM) falls within the member's assignment start/end dates. */
-    function isMonthInAssignment(member: ProjectTeamMember, monthStr: string): boolean {
-      const start = member.assignmentStartDate?.slice(0, 7) ?? null;
-      const end = member.assignmentEndDate?.slice(0, 7) ?? null;
-      if (!start && !end) return true;
-      if (start && monthStr < start) return false;
-      if (end && monthStr > end) return false;
-      return true;
-    }
-
-    /** Rev = hours per month × SOW allocation × Rate. Cost = hours per month × Team allocation × Cost. Only for months within the member's assignment. */
-    function getCalculatedRevAndCost(member: ProjectTeamMember, monthStr: string): { rev: number; cost: number } {
-      if (!isMonthInAssignment(member, monthStr)) return { rev: 0, cost: 0 };
-      const hoursInMonth = getWorkingHoursForMonth(monthStr);
-      const sowPct = member.sowAllocationPct / 100;
-      const teamPct = member.teamAllocationPct / 100;
-      const rev = hoursInMonth * sowPct * member.rate;
-      const cost = hoursInMonth * teamPct * member.cost;
-      return { rev, cost };
-    }
 
     // Team totals and previous period for change badges
     function sumForMonths(monthList: string[]): { rev: number; cost: number } {
@@ -5983,27 +7070,30 @@ function renderProjectDetails(): HTMLElement {
     const finSvgNS = "http://www.w3.org/2000/svg";
     const finIconStroke = 'stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"';
     function finIconRevenue(): SVGElement {
+      /* Lucide banknote-arrow-up — https://lucide.dev/icons/banknote-arrow-up (ISC) */
       const svg = document.createElementNS(finSvgNS, "svg");
       svg.setAttribute("class", "w-5 h-5");
       svg.setAttribute("fill", "none");
       svg.setAttribute("viewBox", "0 0 24 24");
-      svg.innerHTML = `<path ${finIconStroke} d="M12 2v20M17 5H9.5a3.5 3.5 0 000 7h5a3.5 3.5 0 010 7H6"/>`;
+      svg.innerHTML = `<path ${finIconStroke} d="M12 18H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5"/><path ${finIconStroke} d="M18 12h.01"/><path ${finIconStroke} d="M19 22v-6"/><path ${finIconStroke} d="m22 19-3-3-3 3"/><path ${finIconStroke} d="M6 12h.01"/><circle cx="12" cy="12" r="2" fill="none" ${finIconStroke}/>`;
       return svg;
     }
     function finIconCost(): SVGElement {
+      /* Lucide banknote-arrow-down — https://lucide.dev/icons/banknote-arrow-down (ISC) */
       const svg = document.createElementNS(finSvgNS, "svg");
       svg.setAttribute("class", "w-5 h-5");
       svg.setAttribute("fill", "none");
       svg.setAttribute("viewBox", "0 0 24 24");
-      svg.innerHTML = `<path ${finIconStroke} d="M21 4H3v16h18V4zM3 10h18M7 15h2"/>`;
+      svg.innerHTML = `<path ${finIconStroke} d="M12 18H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5"/><path ${finIconStroke} d="m16 19 3 3 3-3"/><path ${finIconStroke} d="M18 12h.01"/><path ${finIconStroke} d="M19 16v6"/><path ${finIconStroke} d="M6 12h.01"/><circle cx="12" cy="12" r="2" fill="none" ${finIconStroke}/>`;
       return svg;
     }
     function finIconPercent(): SVGElement {
+      /* Lucide hand-coins — https://lucide.dev/icons/hand-coins (ISC) */
       const svg = document.createElementNS(finSvgNS, "svg");
       svg.setAttribute("class", "w-5 h-5");
       svg.setAttribute("fill", "none");
       svg.setAttribute("viewBox", "0 0 24 24");
-      svg.innerHTML = `<path ${finIconStroke} d="M8 7h8M8 17h8M7 17l5-10M17 7l-5 10"/>`;
+      svg.innerHTML = `<path ${finIconStroke} d="M11 15h2a2 2 0 1 0 0-4h-3c-.6 0-1.1.2-1.4.6L3 17"/><path ${finIconStroke} d="m7 21 1.6-1.4c.3-.4.8-.6 1.4-.6h4c1.1 0 2.1-.4 2.8-1.2l4.6-4.4a2 2 0 0 0-2.75-2.91l-4.2 3.9"/><path ${finIconStroke} d="m2 16 6 6"/><circle cx="16" cy="9" r="2.9" fill="none" ${finIconStroke}/><circle cx="6" cy="5" r="3" fill="none" ${finIconStroke}/>`;
       return svg;
     }
     function finIconChart(): SVGElement {
@@ -6063,7 +7153,7 @@ function renderProjectDetails(): HTMLElement {
     const finStatItems: { title: string; value: string; change: string | null; vsLabel: string; icon: () => SVGElement; valueColor: string; invertChangeColor?: boolean }[] = [
       { title: "Revenue", value: formatCurrency(totalRevenueAll), change: revenueChange, vsLabel: `vs. ${formatCurrency(totalRevenuePrev)} ${prevPeriodLabel}`, icon: finIconRevenue, valueColor: "text-success" },
       { title: "Total costs", value: formatCurrency(totalCostAll), change: costChange, vsLabel: `vs. ${formatCurrency(totalCostPrev)} ${prevPeriodLabel}`, icon: finIconCost, valueColor: "text-error", invertChangeColor: true },
-      { title: "Operative margin", value: overallMarginPct, change: marginChange, vsLabel: `vs. ${prevPeriodLabel}`, icon: finIconPercent, valueColor: "text-slate-800" },
+      { title: "Operative Margin", value: overallMarginPct, change: marginChange, vsLabel: `vs. ${prevPeriodLabel}`, icon: finIconPercent, valueColor: "text-slate-800" },
       { title: "ROI", value: overallRoiPct, change: roiChange, vsLabel: `vs. ${prevPeriodLabel}`, icon: finIconChart, valueColor: "text-slate-800" },
     ];
     finStatItems.forEach((item) => {
@@ -6114,7 +7204,8 @@ function renderProjectDetails(): HTMLElement {
       const bottom = document.createElement("div");
       bottom.className = "font-semibold text-slate-500 mt-0.5";
       bottom.textContent = `${workingHours} h`;
-      bottom.title = "Working hours (8 × weekdays; Jan 1 and Dec 25 excluded when weekday)";
+      bottom.title =
+        "8h × weekdays; Jan 1 and Dec 25 excluded (e.g. Jan 2026: 21 days → 168 h, not 22 → 176 h)";
       th.appendChild(top);
       th.appendChild(bottom);
       monthRow.appendChild(th);
@@ -6155,7 +7246,7 @@ function renderProjectDetails(): HTMLElement {
       thCost.className = "font-normal text-slate-500 text-center " + revCostColClass;
       headerRow.appendChild(thCost);
     });
-    ["Revenue", "Cost", "Operative margin", "ROI"].forEach((text) => {
+    ["Revenue", "Cost", "Operative Margin", "ROI"].forEach((text) => {
       const th = document.createElement("th");
       th.textContent = text;
       th.className =
@@ -6187,15 +7278,22 @@ function renderProjectDetails(): HTMLElement {
       row.appendChild(createCell(formatCurrency(member.cost), "text-center"));
 
       forecastMonths.forEach((monthStr) => {
+        const ptoDed = getProjectPtoForecastDeductions(member, monthStr);
         const { rev, cost } = getCalculatedRevAndCost(member, monthStr);
         const revTd = document.createElement("td");
         revTd.className =
           "tabular-nums text-center border-l border-slate-200 text-slate-700 min-w-[5.5rem] w-[5.5rem]";
         revTd.textContent = formatCurrency(rev);
+        if (ptoDed.rev > 0) {
+          revTd.title = `Net after PTO — gross ${formatCurrency(rev + ptoDed.rev)}, PTO −${formatCurrency(ptoDed.rev)}`;
+        }
         row.appendChild(revTd);
         const costTd = document.createElement("td");
         costTd.className = "tabular-nums text-center text-slate-700 min-w-[5.5rem] w-[5.5rem]";
         costTd.textContent = formatCurrency(cost);
+        if (ptoDed.cost > 0) {
+          costTd.title = `Net after PTO — gross ${formatCurrency(cost + ptoDed.cost)}, PTO −${formatCurrency(ptoDed.cost)}`;
+        }
         row.appendChild(costTd);
       });
       let memberRev = 0;
@@ -6285,7 +7383,7 @@ function renderProjectDetails(): HTMLElement {
     marginRow.className = "forecast-summary-row font-medium";
     const marginRowLabel = document.createElement("td");
     marginRowLabel.colSpan = 7;
-    marginRowLabel.textContent = "Operative margin %";
+    marginRowLabel.textContent = "Operative Margin %";
     marginRowLabel.className = "text-slate-600";
     marginRow.appendChild(marginRowLabel);
     forecastMonths.forEach((monthStr) => {
@@ -6442,7 +7540,6 @@ function renderProjectDetails(): HTMLElement {
     const rowClass = "flex items-center gap-3 w-full";
     const labelClass = "text-xs text-slate-500 font-normal shrink-0 w-28";
     const inputClass = "input input-bordered input-sm flex-1 min-w-0 text-xs border border-slate-200 rounded-md bg-slate-50 text-slate-800 min-h-8 focus:bg-white focus:border-indigo-400 focus:outline-none focus:ring-1 focus:ring-indigo-400/30";
-    const selectClass = "select select-bordered select-sm flex-1 min-w-0 text-xs border border-slate-200 rounded-md bg-slate-50 text-slate-800 min-h-8 focus:bg-white focus:border-indigo-400";
 
     const teamForm = createElement("form", { className: "flex flex-col gap-3" }) as HTMLFormElement;
 
@@ -6475,22 +7572,6 @@ function renderProjectDetails(): HTMLElement {
     roleGroup.appendChild(roleLabel);
     roleGroup.appendChild(roleInput);
 
-    const billableGroup = createElement("div", { className: rowClass });
-    const billableLabel = createElement("label", { className: labelClass, text: "Billable" }) as HTMLLabelElement;
-    billableLabel.htmlFor = "modal-team-billable";
-    const billableSelect = createElement("select") as HTMLSelectElement;
-    billableSelect.id = "modal-team-billable";
-    billableSelect.name = "billable";
-    billableSelect.className = selectClass;
-    billableSelect.required = true;
-    ["Yes", "No"].forEach((v) => {
-      const opt = createElement("option", { text: v }) as HTMLOptionElement;
-      opt.value = v;
-      billableSelect.appendChild(opt);
-    });
-    billableGroup.appendChild(billableLabel);
-    billableGroup.appendChild(billableSelect);
-
     const teamAllocGroup = createElement("div", { className: rowClass });
     const teamAllocLabel = createElement("label", { className: labelClass, text: "Team allocation (%)" }) as HTMLLabelElement;
     teamAllocLabel.htmlFor = "modal-team-teamalloc";
@@ -6521,16 +7602,38 @@ function renderProjectDetails(): HTMLElement {
     sowAllocGroup.appendChild(sowAllocLabel);
     sowAllocGroup.appendChild(sowAllocInput);
 
+    const billableGroup = createElement("div", { className: rowClass });
+    const billableLabel = createElement("label", { className: labelClass, text: "Billable" }) as HTMLLabelElement;
+    billableLabel.htmlFor = "modal-team-billable-display";
+    const billableDisplay = createElement("div", {
+      id: "modal-team-billable-display",
+      className:
+        inputClass +
+        " cursor-default bg-slate-100 text-slate-700 select-none pointer-events-none tabular-nums",
+      text: "No",
+    });
+    billableDisplay.title = "Automatic: Yes when SOW allocation % > 0; otherwise No.";
+    billableGroup.appendChild(billableLabel);
+    billableGroup.appendChild(billableDisplay);
+
+    function syncBillableFromSow(): void {
+      const sow = Number(sowAllocInput.value || "0");
+      billableDisplay.textContent = sow > 0 ? "Yes" : "No";
+    }
+    sowAllocInput.addEventListener("input", syncBillableFromSow);
+    sowAllocInput.addEventListener("change", syncBillableFromSow);
+
     const rateGroup = createElement("div", { className: rowClass });
     const rateLabel = createElement("label", { className: labelClass, text: "Rate" }) as HTMLLabelElement;
     rateLabel.htmlFor = "modal-team-rate";
     const rateInput = createElement("input") as HTMLInputElement;
     rateInput.id = "modal-team-rate";
     rateInput.name = "rate";
-    rateInput.className = inputClass;
-    rateInput.type = "number";
-    rateInput.min = "0";
-    rateInput.step = "1";
+    rateInput.className = inputClass + " tabular-nums";
+    rateInput.type = "text";
+    rateInput.inputMode = "decimal";
+    rateInput.autocomplete = "off";
+    rateInput.placeholder = "";
     rateInput.required = true;
     rateGroup.appendChild(rateLabel);
     rateGroup.appendChild(rateInput);
@@ -6588,9 +7691,9 @@ function renderProjectDetails(): HTMLElement {
 
     teamForm.appendChild(employeeFieldWrap);
     teamForm.appendChild(roleGroup);
-    teamForm.appendChild(billableGroup);
     teamForm.appendChild(teamAllocGroup);
     teamForm.appendChild(sowAllocGroup);
+    teamForm.appendChild(billableGroup);
     teamForm.appendChild(rateGroup);
     teamForm.appendChild(costGroup);
     teamForm.appendChild(startDateGroup);
@@ -6619,17 +7722,15 @@ function renderProjectDetails(): HTMLElement {
     if (existingMember) {
       employeeInput.value = existingMember.employeeName;
       roleInput.value = existingMember.mercerRole;
-      billableSelect.value = existingMember.billable;
       teamAllocInput.value = String(existingMember.teamAllocationPct ?? "");
       sowAllocInput.value = String(existingMember.sowAllocationPct ?? "");
-      rateInput.value = String(existingMember.rate ?? "");
+      rateInput.value = formatCurrency(Number(existingMember.rate ?? 0));
       costInput.value = String(existingMember.cost ?? "");
       startDateInput.value = existingMember.assignmentStartDate ?? "";
       endDateInput.value = existingMember.assignmentEndDate ?? "";
+      syncBillableFromSow();
     } else {
-      if (resources.length > 0) {
-        billableSelect.value = "Yes";
-      }
+      syncBillableFromSow();
     }
 
 
@@ -6665,7 +7766,8 @@ function renderProjectDetails(): HTMLElement {
           e.preventDefault();
           employeeInput.value = resource.name;
           roleInput.value = resource.mercerRole;
-          rateInput.value = String(resource.defaultRate ?? "");
+          rateInput.value = formatCurrency(Number(resource.defaultRate ?? 0));
+          syncBillableFromSow();
           clearSuggestions();
           employeeInput.focus();
         });
@@ -6692,10 +7794,10 @@ function renderProjectDetails(): HTMLElement {
 
       const employeeName = employeeInput.value.trim();
       const mercerRole = roleInput.value.trim();
-      const billable = billableSelect.value as "Yes" | "No";
       const teamAllocationPct = Number(teamAllocInput.value || "0");
       const sowAllocationPct = Number(sowAllocInput.value || "0");
-      const rate = Number(rateInput.value || "0");
+      const billable: "Yes" | "No" = sowAllocationPct > 0 ? "Yes" : "No";
+      const rate = parseCurrencyInputToNumber(rateInput.value);
       const existingId = existingMember?.id ?? null;
       const cost = Number(costInput.value || "0");
       const assignmentStartDate = startDateInput.value.trim() || null;
@@ -6823,13 +7925,13 @@ function renderProjectDetails(): HTMLElement {
     clearMemberBtn.addEventListener("click", () => {
       employeeInput.value = "";
       roleInput.value = "";
-      billableSelect.value = "Yes";
       teamAllocInput.value = "";
       sowAllocInput.value = "";
       rateInput.value = "";
       costInput.value = "";
       startDateInput.value = "";
       endDateInput.value = "";
+      syncBillableFromSow();
       employeeInput.focus();
     });
 
